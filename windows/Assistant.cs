@@ -213,7 +213,7 @@ static class Assistant {
         Console.WriteLine("已运行。订阅尚未应用时会保持 BLOCK。");
     }
     static void Verify(){
-        Need(Running()&&Fresh(),"本地还没通过核验。检查 Home-Pick 与状态文件，先不要使用相关应用。");
+        Need(Running()&&Fresh(),"本地还没通过核验。检查 Home-Pick 与状态文件，先不要使用相关应用。TUN 关闭时会暂停核验。");
         var start=new ProcessStartInfo(Curl,"-q --noproxy \"*\" -fs --max-time 10 --max-filesize 8192 https://www.cloudflare.com/cdn-cgi/trace") {
             UseShellExecute=false,RedirectStandardOutput=true,CreateNoWindow=true
         };
@@ -249,7 +249,7 @@ static class Assistant {
         }
         Console.WriteLine("3/4  在资源管理器地址栏输入 %LOCALAPPDATA%\\HomeRouteKit");
         Console.WriteLine("将 profile.local.js 用于当前订阅的扩展脚本，保存并重新应用。已经设置过可跳过。");
-        Console.WriteLine("确认规则模式、虚拟网卡、严格路由和 DNS 接管。等待 Home-Pick 出现可用路径。");
+        Console.WriteLine("确认规则模式、Mihomo 虚拟网卡、严格路由和 DNS 接管，关闭 Clash 全局 IPv6。等待检查通过。");
         if(!Yes("确认已接管，允许联网验证系统出口"))return;
         for(int i=0;i<30&&!Fresh();i++)Thread.Sleep(1000);
         Verify();

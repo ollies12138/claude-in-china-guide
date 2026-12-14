@@ -20,6 +20,8 @@ for(let mask=0;mask<256;mask++){
   const cfg=render(['Other',...present].reverse().map(node));
   const [pick,global]=cfg['proxy-groups'];
   assert.equal(cfg.mode,'rule');
+  assert.equal(cfg.ipv6,false);
+  assert.equal(cfg.dns.ipv6,false);
   assert.deepEqual(global.proxies,['Home']);
   assert.equal(cfg['proxy-providers'],undefined);
   assert.equal(cfg.rules[0],'NETWORK,UDP,REJECT');

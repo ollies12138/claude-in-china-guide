@@ -22,3 +22,7 @@
 !/CoworkIdle.cs
 !/CoworkIdle.cmd
 !/CoworkIdle.md
+!/TunFence.cs
+!/Manage-TunFence.ps1
+!/IPv4-Only.ps1
+!/Network-Modes.md

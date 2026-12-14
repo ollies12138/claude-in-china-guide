@@ -47,6 +47,7 @@
 
 | 内容 | 含义与处理 |
 |---|---|
+| BLOCK paused | 关闭 TUN 时正常。开启后仍暂停时，按[双模式说明](../Network-Modes.md)检查网卡、路由和内核 IPv6 设置 |
 | `OPEN verified` | 本轮符合预期。还要看时间是否新鲜，以及浏览器是否走同一路径 |
 | `starting` / `checking changed path` | 首次启动或选线变化，等待再次核验 |
 | `no eligible path` | 确认检查程序和扩展脚本版本一致，查看 Home-Pick 是否为选择组，扩展脚本是否生效，本机管道是否兼容 |

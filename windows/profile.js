@@ -29,6 +29,7 @@ function main(config) {
     }
   }
   config.mode="rule";
+  config.ipv6=false;
   config["allow-lan"]=false;
   config["find-process-mode"]="strict";
   config["proxy-groups"]=[];

@@ -48,6 +48,7 @@ static class HomeCheck {
 
     static void Expire(object unused) {
         lock (Sync) {
+            if(enabled && Now>=routeDeadline) UpdateMode("controller stale");
             if (approved != 0 && Now >= until) Set(0, "verification expired");
         }
     }
@@ -59,7 +60,7 @@ static class HomeCheck {
                 int port;
                 lock (Sync) {
                     port = approved;
-                    if (port == 0 || Now >= until) return;
+                    if (!enabled || Now>=routeDeadline || port==0 || Now>=until) return;
                     Clients.Add(front);
                     Clients.Add(back);
                 }
@@ -214,7 +215,7 @@ static class HomeCheck {
         return matches[0].Groups[1].Value == Expected ? null : "exit mismatch";
     }
 
-    static string Verify(int port) {
+    static string Verify(int port,long ticket) {
         var start = new ProcessStartInfo {
             FileName = Path.Combine(Environment.SystemDirectory,"curl.exe"),
             Arguments = "-q --silent --fail --max-time 9 --max-filesize 8192 --proxy-basic --config - " +
@@ -228,71 +229,173 @@ static class HomeCheck {
             p.StandardInput.WriteLine("proxy-user = \"gate:" + key + "\"");
             p.StandardInput.Close();
             var body = p.StandardOutput.ReadToEndAsync();
-            if (!p.WaitForExit(11000)) { p.Kill(); return "probe timeout"; }
+            long deadline=Now+11000;
+            while(!p.WaitForExit(200)) if(!Active(ticket) || Now>=deadline) {
+                if(!p.HasExited) p.Kill(); return "probe timeout";
+            }
             return CheckResponse(p.ExitCode, body.Result);
         }
     }
 
-    static void Block(string why) {
-        Set(0,why);
-        try { Mirror("REJECT"); } catch(Exception) {}
+    // Mode changes invalidate every in-flight probe and its approval.
+    static readonly AutoResetEvent ModeChanged=new AutoResetEvent(false);
+    static long generation, routeDeadline;
+    static bool enabled;
+    static string pausedReason;
+    static bool Active(long ticket) {
+        lock(Sync) return enabled && ticket==generation && Now<routeDeadline;
+    }
+    static void UpdateMode(string reason) {
+        lock(Sync) {
+            bool next=reason==null;
+            if(next) routeDeadline=Now+5500;
+            if(next==enabled && reason==pausedReason) return;
+            enabled=next;pausedReason=reason;generation++;
+            Set(0,next?"checking TUN path":"paused "+reason);
+            ModeChanged.Set();
+        }
+    }
+    // GetBestInterfaceEx is a local routing table lookup. No packets are sent.
+    [System.Runtime.InteropServices.DllImport("iphlpapi.dll")]
+    static extern uint GetBestInterfaceEx(byte[] address,out uint index);
+    static int RouteFor(string target) {
+        var endpoint=new IPEndPoint(IPAddress.Parse(target),443).Serialize();
+        var address=new byte[endpoint.Size];
+        for(int i=0;i<address.Length;i++) address[i]=endpoint[i];
+        uint index;
+        return GetBestInterfaceEx(address,out index)==0 ? (int)index : -1;
+    }
+    static bool TunRoutes() {
+        foreach(var nic in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()) {
+            if(!String.Equals(nic.Name,"Mihomo",StringComparison.OrdinalIgnoreCase) ||
+                nic.OperationalStatus!=System.Net.NetworkInformation.OperationalStatus.Up) continue;
+            var props=nic.GetIPProperties();
+            bool v4=false;
+            foreach(var addr in props.UnicastAddresses) {
+                if(addr.Address.Equals(IPAddress.Parse("198.18.0.1"))) v4=true;
+            }
+            return v4 && props.GetIPv4Properties().Index==RouteFor("1.1.1.1");
+        }
+        return false;
+    }
+    static string Evaluate(string response,Func<bool> routes) {
+        var c=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(response);
+        var tun=c["tun"] as Dictionary<string,object>;
+        if(tun==null || !Object.Equals(tun["enable"],true)) return "TUN off";
+        if(!Object.Equals(c["ipv6"],false)) return "IPv4 required";
+        if(!Object.Equals(c["mode"],"rule") || !Object.Equals(tun["device"],"Mihomo") ||
+           !Object.Equals(tun["auto-route"],true) || !Object.Equals(tun["strict-route"],true)) return "TUN settings";
+        return routes() ? null : "TUN routes";
+    }
+    static void Modes() {
+        for(;;) {
+            try { UpdateMode(Evaluate(Request("/configs",null,1300),TunRoutes)); }
+            catch(Exception) { UpdateMode("controller unavailable"); }
+            Thread.Sleep(1500);
+        }
+    }
+    static void Delay(int ms,long ticket) {
+        long end=Now+ms;
+        while(Active(ticket)) {
+            int left=(int)(end-Now);
+            if(left<=0) break;
+            ModeChanged.WaitOne(left);
+        }
     }
     static void CheckLoop() {
         Group previous=null;
         Planner plan=null;
+        long lastTicket=-1;
         while(true) {
+            long ticket;
+            lock(Sync) ticket=generation;
+            if(!Active(ticket)) {ModeChanged.WaitOne(1500);continue;}
+            if(lastTicket!=ticket) {previous=null;lastTicket=ticket;}
             try {
                 var g=ReadGroup();
                 if(previous==null || !Same(previous,g)) {
-                    Set(0,"checking changed path");
+                    lock(Sync) { if(!Active(ticket)) continue; Set(0,"checking changed path"); }
                     plan=new Planner(g.all.Length-1,Array.IndexOf(g.all,g.now));
                     previous=g;
                 }
                 int i=plan.Next;
                 if(plan.Wait(Now)>0) {
-                    Thread.Sleep((int)Math.Min(5000L,plan.Wait(Now)));
+                    Delay((int)Math.Min(5000L,plan.Wait(Now)),ticket);
                     continue;
                 }
                 lock(Sync) {
+                    if(!Active(ticket)) continue;
                     if(approved!=0 && (approved!=Port+i || g.now!=g.all[i])) Set(0,"checking changed path");
                 }
-                string failure=Verify(Port+i);
+                string failure=Verify(Port+i,ticket);
+                if(!Active(ticket)) continue;
                 if(failure!=null) {
-                    Block(failure);
+                    lock(Sync) { if(!Active(ticket)) continue; Set(0,failure); }
+                    try { if(Active(ticket)) Mirror("REJECT"); } catch(Exception) {}
                     plan.Failed(Now,failure=="exit mismatch");
-                    Thread.Sleep(4000);
+                    Delay(4000,ticket);
                     continue;
                 }
                 var after=ReadGroup();
                 if(!Same(g,after)) throw new InvalidDataException();
                 if(after.now!=g.all[i]) {
+                    if(!Active(ticket)) continue;
                     Mirror(g.all[i]);
                     after=ReadGroup();
                     if(!Same(g,after) || after.now!=g.all[i]) throw new InvalidDataException();
                 }
-                plan.Verified(Now);
-                Set(Port+i,"verified path "+i);
+                // Refresh the local mode at the release boundary as well as on the timer.
+                if(Evaluate(Request("/configs",null,1300),TunRoutes)!=null) {
+                    lock(Sync) if(Active(ticket)) UpdateMode("TUN changed");
+                    continue;
+                }
+                lock(Sync) {
+                    if(!Active(ticket)) continue;
+                    plan.Verified(Now);
+                    Set(Port+i,"verified path "+i);
+                }
                 long due=Now+15000;
-                Thread.Sleep(3500);
+                Delay(3500,ticket);
                 int candidate=plan.Sample(Now);
-                if(candidate>0) {
+                if(candidate>0 && Active(ticket)) {
                     int ms=Measure(g.all[candidate]);
                     plan.Record(candidate,ms,Now);
                 }
-                Thread.Sleep((int)Math.Max(3000L,due-Now));
+                Delay((int)Math.Max(3000L,due-Now),ticket);
             } catch(Exception ex) {
-                Set(0,ex is InvalidDataException ? "no eligible path" : "check failed "+ex.GetType().Name);
+                lock(Sync) {
+                    if(!Active(ticket)) continue;
+                    Set(0,ex is InvalidDataException ? "no eligible path" : "check failed "+ex.GetType().Name);
+                }
                 previous=null;
-                Thread.Sleep(5000);
+                Delay(5000,ticket);
             }
         }
     }
+
 
 #if SELF_TEST
     static void Assert(bool value,string keyName) {
         if(!value) throw new Exception(keyName);
     }
     static int Main(string[] args) {
+        string ready="{\"ipv6\":false,\"mode\":\"rule\",\"tun\":{\"enable\":true,\"device\":\"Mihomo\",\"auto-route\":true,\"strict-route\":true}}";
+        Assert(Evaluate(ready,()=>true)==null && Evaluate(ready,()=>false)!=null,"route lost");
+        Assert(Evaluate(ready.Replace("true","false"),()=>true)!=null,"off");
+        Assert(Evaluate(ready.Replace("false","true"),()=>true)!=null,"IPv6 enabled");
+        Assert(Evaluate(ready.Replace("rule","direct"),()=>true)!=null,"direct");
+        Assert(Evaluate(ready.Replace("Mihomo","other"),()=>true)!=null,"other adapter");
+        UpdateMode(null);
+        long old=generation;
+        Assert(Active(old) && approved==0,"fresh boot locked");
+        Set(Port+1,"test"); UpdateMode("TUN off");
+        Assert(!Active(old) && approved==0,"pause revokes approval");
+        UpdateMode(null);
+        Assert(!Active(old) && Active(generation) && approved==0,"no reuse after re-enable");
+        routeDeadline=Now; Expire(null);
+        Assert(!enabled && approved==0,"mode expired");
+        Assert(RouteFor("1.1.1.1")>0,"local IPv4 route lookup");
+        Console.WriteLine("PASS TUN off, route mismatch, re-enable, expiry");
         var p=new Planner(3,1);
         p.Verified(0);
         Assert(p.Sample(0)==1 && p.Sample(1)==2 && p.Sample(2)==3 && p.Sample(3)==1,"rotation");
@@ -368,6 +471,7 @@ static class HomeCheck {
             }
             Set(0,"starting");
             using (var watchdog = new Timer(Expire,null,1000,1000)) {
+                new Thread(Modes) { IsBackground=true }.Start();
                 new Thread(CheckLoop) { IsBackground=true }.Start();
                 while (true) {
                     var client = gate.AcceptTcpClient();

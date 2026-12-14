@@ -28,6 +28,8 @@
 
 ## 第三步　看 WebRTC 和 IPv6
 
+本教程的固定公网 IPv4 方案要求受保护的目标不显示另一个公网 IPv6。若 IPv6 一栏无法完成检测，先记录为未验证。可按[双模式说明](../Network-Modes.md)逐项复查，不能只凭 DNS 开关判断。
+
 在页面的 WebRTC UDP 一栏点「深度查询」，或打开 [WebRTC 检测](https://ip.net.coffee/webrtc/)。再到[分流查询](https://ip.net.coffee/)查看 IPv4 和 IPv6。
 
 | 现象 | 结论 |
