@@ -82,15 +82,27 @@ static class Assistant {
     }
     static string Local(string name){return Path.Combine(Root,name);}
     static string Expected(){return File.ReadAllText(Local("expected.txt")).Trim();}
-    static bool Fresh() {
+    static bool Fresh(bool wait=false) {
         var file=Local("status.txt");
-        if(!File.Exists(file)||!File.Exists(Local("expected.txt")))return false;
-        try {
-            double age=(DateTime.UtcNow-File.GetLastWriteTimeUtc(file)).TotalSeconds;
-            if(age<0||age>=30)return false;
-            string state=File.ReadAllText(file);
-            return state.Contains(" OPEN verified path ") || state.Contains(" OPEN verified "+Expected()+" path ");
-        } catch(IOException){return false;}
+        if(!File.Exists(Local("expected.txt")))return false;
+        var timer=Stopwatch.StartNew();
+        do {
+            try {
+                string state=File.ReadAllText(file).Trim();
+                var m=System.Text.RegularExpressions.Regex.Match(state,@"^(\S+) OPEN verified path [1-8]$");
+                DateTimeOffset stamp;
+                if(!m.Success || !DateTimeOffset.TryParseExact(m.Groups[1].Value,"o",
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.None,out stamp))return false;
+                double age=(DateTimeOffset.UtcNow-stamp).TotalSeconds;
+                if(age<0 || age>=12)return false;
+                if(age<5)return Running();
+            } catch(IOException){return false;}
+              catch(UnauthorizedAccessException){return false;}
+            if(!wait)return false;
+            Thread.Sleep(100);
+        } while(timer.ElapsedMilliseconds<7000);
+        return false;
     }
     static string Entry(){
         using(var run=Registry.CurrentUser.OpenSubKey(Run)){
@@ -107,7 +119,7 @@ static class Assistant {
         Console.WriteLine("系统查询工具可用   "+Y(File.Exists(Curl)));
         Console.WriteLine("相关监听端口数量   "+ports.Length);
         Console.WriteLine("程序已启动         "+Y(Running()));
-        Console.WriteLine("最近验证通过       "+Y(Running()&&Fresh()));
+        Console.WriteLine("最近验证通过       "+Y(Running()&&Fresh(true)));
         Console.WriteLine("登录自启           "+Y(Entry()=="\""+Exe+"\""));
         if(!installed)Console.WriteLine("首次使用时，最后三项显示“否”是正常的。");
         if(!channel)Console.WriteLine("未检测到兼容管道。先打开 Clash，并确认只运行一个兼容内核。");
@@ -213,14 +225,14 @@ static class Assistant {
         Console.WriteLine("已运行。订阅尚未应用时会保持 BLOCK。");
     }
     static void Verify(){
-        Need(Running()&&Fresh(),"本地还没通过核验。检查 Home-Pick 与状态文件，先不要使用相关应用。TUN 关闭时会暂停核验。");
+        Need(Running()&&Fresh(true),"本地还没通过核验。检查 Home-Pick 与状态文件，先不要使用相关应用。TUN 关闭时会暂停核验。");
         var start=new ProcessStartInfo(Curl,"-q --noproxy \"*\" -fs --max-time 10 --max-filesize 8192 https://www.cloudflare.com/cdn-cgi/trace") {
             UseShellExecute=false,RedirectStandardOutput=true,CreateNoWindow=true
         };
         using(var p=Process.Start(start)){
             string result=p.StandardOutput.ReadToEnd();p.WaitForExit();
             var lines=result.Split('\n').Where(l=>l.StartsWith("ip=",StringComparison.Ordinal)).ToArray();
-            Need(p.ExitCode==0&&lines.Length==1&&lines[0].TrimEnd('\r')=="ip="+Expected()&&Running()&&Fresh(),
+            Need(p.ExitCode==0&&lines.Length==1&&lines[0].TrimEnd('\r')=="ip="+Expected()&&Running()&&Fresh(true),
                 "系统出口未通过核对。请停止使用相关应用，复查 TUN 与路由。");
         }
         Console.WriteLine("本次系统出口符合预期。仍需核对浏览器和手机。");
@@ -228,7 +240,7 @@ static class Assistant {
     static void Login(bool enable){
         string cmd="\""+Exe+"\"";
         Need(Entry()==null||Entry()==cmd,"同名启动项已存在，未修改。");
-        if(enable)Need(Running()&&Fresh(),"出口尚未核验，未设置登录启动。");
+        if(enable)Need(Running()&&Fresh(true),"出口尚未核验，未设置登录启动。");
         using(var run=Registry.CurrentUser.CreateSubKey(Run)){
             if(enable)run.SetValue(StartupName,cmd);else run.DeleteValue(StartupName,false);
         }

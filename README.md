@@ -7,6 +7,8 @@
 
 [交给 Codex](#交给-codex) · [电脑教程](docs/windows.md) · [手机教程](docs/iphone.md) · [IP Coffee 验收](docs/verify.md) · [故障排查与撤销](docs/faq.md)
 
+**Windows 出口复核**　核验失败会断开已有连接，通过后自动恢复。新连接等待续验时可能短暂停顿。旧版用户请按[升级说明](docs/windows.md)重建本机程序并应用配套脚本。
+
 **Windows 双模式**　[关闭 TUN 暂停检测、开启后重新核验、IPv4 建议与可选联网限制](Network-Modes.md)。网络切换前先退出敏感应用。固定出口仅提供 IPv4 时，建议只用 IPv4。整机策略需要读者单独确认并安装。
 
 ## 先准备什么

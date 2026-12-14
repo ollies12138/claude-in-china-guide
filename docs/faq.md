@@ -52,6 +52,9 @@
 | `starting` / `checking changed path` | 首次启动或选线变化，等待再次核验 |
 | `no eligible path` | 确认检查程序和扩展脚本版本一致，查看 Home-Pick 是否为选择组，扩展脚本是否生效，本机管道是否兼容 |
 | `exit mismatch` | 检测站看到的 IP 与期望不一致。向提供方独立核实，不自动把新 IP 当成正确值 |
+| `probe failed code …` / `probe timeout` | 请求失败或超时。按[双模式说明](../Network-Modes.md)查看本机记录，等待重新核验 |
+| `verification expired` / `stale probe` | 续验没有及时完成，旧连接已失效。反复出现时检查线路延迟 |
+| `BLOCK paused selector changed` / `network changed` | 选线或网络地址变化。等待检查程序重新确认路由和出口 |
 | `unverified or timeout` / `invalid trace` | 检测站未给出有效回显，可能超时、被拒绝或返回异常内容。保持阻断，等复核 |
 | `verification expired` / `check failed` | 本地验证过期或程序读不到状态。查进程、管道和端口，必要时恢复旧配置 |
 

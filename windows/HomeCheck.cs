@@ -24,24 +24,47 @@ static class HomeCheck {
     static readonly string Home = AppDomain.CurrentDomain.BaseDirectory;
     static readonly object Sync = new object();
     static readonly HashSet<TcpClient> Clients = new HashSet<TcpClient>();
-    static long until;
+    // Bound stale approvals even while a probe or the controller is stuck.
+    const int LeaseMs=12000, AdmissionMs=5000, RefreshMs=5000, ControllerMs=3000;
+    static long until, admitUntil, blockedEpoch;
+    static Group approvedGroup;
     static int approved;
     static string key = null;
 
-    static void Set(int port, string reason) {
+    // Only local reason codes, counters and path indices reach disk.
+    static void Audit(string line) {
+        try {
+            string path=Path.Combine(Home,"events.log");
+            if(File.Exists(path) && new FileInfo(path).Length>=524288) {
+                if(File.Exists(path+".1")) File.Delete(path+".1");
+                File.Move(path,path+".1");
+            }
+            File.AppendAllText(path,line+Environment.NewLine);
+        } catch(IOException) {} catch(UnauthorizedAccessException) {}
+    }
+    static void Set(int port, string reason, long started=-1, Group group=null) {
         lock (Sync) {
+            long now=Now;
+            if(started<0) started=now;
+            int prior=approved, closed=0;
             if (approved != port || port == 0 || Now >= until) {
                 approved = 0;
+                blockedEpoch++;
+                closed=Clients.Count;
                 foreach (TcpClient c in Clients) try { c.Close(); } catch {}
                 Clients.Clear();
             }
             approved = port;
-            until = Now+30000;
+            approvedGroup=port==0?null:group;
+            until=port==0?0:started+LeaseMs;
+            admitUntil=port==0?0:Math.Min(until,now+AdmissionMs);
             #if !SELF_TEST
+            string line=DateTime.UtcNow.ToString("o")+" "+(port==0?"BLOCK ":"OPEN ")+reason;
             try {
-                File.WriteAllText(Path.Combine(Home, "status.txt"),
-                    DateTime.UtcNow.ToString("o") + " " + (port == 0 ? "BLOCK " : "OPEN ") + reason + Environment.NewLine);
-            } catch (IOException) {}
+                File.WriteAllText(Path.Combine(Home,"status.txt"),line+Environment.NewLine);
+            } catch(IOException) {} catch(UnauthorizedAccessException) {}
+            Audit(line+" prior="+(prior==0?0:prior-Port)+" socketsClosed="+closed+
+                  " elapsedMs="+(now-started));
             #endif
         }
     }
@@ -53,18 +76,32 @@ static class HomeCheck {
         }
     }
 
+    // A new stream can wait briefly for renewal, but never across a revocation.
+    static bool Live(long epoch) {
+        return enabled && epoch==blockedEpoch && approved!=0 && Now<routeDeadline && Now<until;
+    }
     static async void Forward(TcpClient front) {
         using (front)
         using (var back = new TcpClient(AddressFamily.InterNetwork)) {
             try {
                 int port;
+                long epoch;
                 lock (Sync) {
                     port = approved;
-                    if (!enabled || Now>=routeDeadline || port==0 || Now>=until) return;
+                    epoch=blockedEpoch;
+                    if (!Live(epoch)) return;
                     Clients.Add(front);
                     Clients.Add(back);
                 }
+                for(;;) {
+                    lock(Sync) {
+                        if(!Live(epoch)) return;
+                        if(Now<admitUntil) break;
+                    }
+                    await Task.Delay(80);
+                }
                 await back.ConnectAsync(IPAddress.Loopback, port);
+                lock(Sync) if(!Live(epoch) || Now>=admitUntil) return;
                 using (var a = front.GetStream())
                 using (var b = back.GetStream()) {
                     var ab = a.CopyToAsync(b, 16384);
@@ -122,7 +159,7 @@ static class HomeCheck {
         return true;
     }
     static Group ReadGroup() {
-        var g=Json.Deserialize<Group>(Request("/proxies/"+GroupName,null,1300));
+        var g=new JavaScriptSerializer().Deserialize<Group>(Request("/proxies/"+GroupName,null,1300));
         if(!Valid(g)) throw new InvalidDataException();
         return g;
     }
@@ -218,7 +255,7 @@ static class HomeCheck {
     static string Verify(int port,long ticket) {
         var start = new ProcessStartInfo {
             FileName = Path.Combine(Environment.SystemDirectory,"curl.exe"),
-            Arguments = "-q --silent --fail --max-time 9 --max-filesize 8192 --proxy-basic --config - " +
+            Arguments = "-q --silent --fail --max-time 6 --max-filesize 8192 --proxy-basic --config - " +
                 "--proxy http://127.0.0.1:" + port + " --noproxy \"\" " +
                 "--write-out \"\\nHTTP=%{http_code}\" https://www.cloudflare.com/cdn-cgi/trace",
             UseShellExecute = false, CreateNoWindow = true,
@@ -229,10 +266,11 @@ static class HomeCheck {
             p.StandardInput.WriteLine("proxy-user = \"gate:" + key + "\"");
             p.StandardInput.Close();
             var body = p.StandardOutput.ReadToEndAsync();
-            long deadline=Now+11000;
+            long deadline=Now+6500;
             while(!p.WaitForExit(200)) if(!Active(ticket) || Now>=deadline) {
                 if(!p.HasExited) p.Kill(); return "probe timeout";
             }
+            if(p.ExitCode!=0) return "probe failed code "+p.ExitCode;
             return CheckResponse(p.ExitCode, body.Result);
         }
     }
@@ -248,7 +286,8 @@ static class HomeCheck {
     static void UpdateMode(string reason) {
         lock(Sync) {
             bool next=reason==null;
-            if(next) routeDeadline=Now+5500;
+            if(next && enabled && Now>=routeDeadline) UpdateMode("controller stale");
+            if(next) routeDeadline=Now+ControllerMs;
             if(next==enabled && reason==pausedReason) return;
             enabled=next;pausedReason=reason;generation++;
             Set(0,next?"checking TUN path":"paused "+reason);
@@ -287,11 +326,28 @@ static class HomeCheck {
            !Object.Equals(tun["auto-route"],true) || !Object.Equals(tun["strict-route"],true)) return "TUN settings";
         return routes() ? null : "TUN routes";
     }
+    static bool StillSelected(Group previous,Group current,int index) {
+        return previous!=null && current!=null && Same(previous,current) &&
+            index>0 && index<current.all.Length && current.now==current.all[index];
+    }
+    static void PollMode() {
+        long ticket, epoch;
+        int port;
+        lock(Sync) {ticket=generation;epoch=blockedEpoch;port=approved;}
+        var reason=Evaluate(Request("/configs",null,1300),TunRoutes);
+        var group=reason==null && port!=0 ? ReadGroup() : null;
+        lock(Sync) {
+            if(ticket!=generation) return;
+            if(reason==null && port!=0 && epoch==blockedEpoch &&
+               !StillSelected(approvedGroup,group,port-Port)) reason="selector changed";
+            UpdateMode(reason);
+        }
+    }
     static void Modes() {
         for(;;) {
-            try { UpdateMode(Evaluate(Request("/configs",null,1300),TunRoutes)); }
+            try { PollMode(); }
             catch(Exception) { UpdateMode("controller unavailable"); }
-            Thread.Sleep(1500);
+            Thread.Sleep(750);
         }
     }
     static void Delay(int ms,long ticket) {
@@ -305,7 +361,7 @@ static class HomeCheck {
     static void CheckLoop() {
         Group previous=null;
         Planner plan=null;
-        long lastTicket=-1;
+        long lastTicket=-1, nextSample=0;
         while(true) {
             long ticket;
             lock(Sync) ticket=generation;
@@ -327,10 +383,11 @@ static class HomeCheck {
                     if(!Active(ticket)) continue;
                     if(approved!=0 && (approved!=Port+i || g.now!=g.all[i])) Set(0,"checking changed path");
                 }
+                long started=Now;
                 string failure=Verify(Port+i,ticket);
                 if(!Active(ticket)) continue;
                 if(failure!=null) {
-                    lock(Sync) { if(!Active(ticket)) continue; Set(0,failure); }
+                    lock(Sync) { if(!Active(ticket)) continue; Set(0,failure,started); }
                     try { if(Active(ticket)) Mirror("REJECT"); } catch(Exception) {}
                     plan.Failed(Now,failure=="exit mismatch");
                     Delay(4000,ticket);
@@ -351,17 +408,22 @@ static class HomeCheck {
                 }
                 lock(Sync) {
                     if(!Active(ticket)) continue;
+                    if(Now-started>=LeaseMs) { Set(0,"stale probe",started); continue; }
                     plan.Verified(Now);
-                    Set(Port+i,"verified path "+i);
+                    Set(Port+i,"verified path "+i,started,after);
                 }
-                long due=Now+15000;
-                Delay(3500,ticket);
-                int candidate=plan.Sample(Now);
-                if(candidate>0 && Active(ticket)) {
-                    int ms=Measure(g.all[candidate]);
-                    plan.Record(candidate,ms,Now);
+                // Keep relay samples serialized. Skip them when a slow verification
+                // has already consumed the time needed for the next renewal.
+                long due=started+RefreshMs;
+                if(Now>=nextSample && due-Now>=3000 && Active(ticket)) {
+                    int candidate=plan.Sample(Now);
+                    if(candidate>0) {
+                        nextSample=Now+15000;
+                        int ms=Measure(g.all[candidate]);
+                        if(Active(ticket)) plan.Record(candidate,ms,Now);
+                    }
                 }
-                Delay((int)Math.Max(3000L,due-Now),ticket);
+                Delay((int)Math.Max(250L,due-Now),ticket);
             } catch(Exception ex) {
                 lock(Sync) {
                     if(!Active(ticket)) continue;
@@ -377,6 +439,57 @@ static class HomeCheck {
 #if SELF_TEST
     static void Assert(bool value,string keyName) {
         if(!value) throw new Exception(keyName);
+    }
+    static void TestGate() {
+        UpdateMode("test");
+        UpdateMode(null);
+        var g=new Group{type="Selector",all=new[]{"REJECT","Path-1"},now="Path-1"};
+        Assert(StillSelected(g,g,1),"selector unchanged");
+        Assert(!StillSelected(g,new Group{all=g.all,now="REJECT"},1),"selector rejected");
+        Assert(!StillSelected(g,new Group{all=new[]{"REJECT","other"},now="other"},1),"selector replaced");
+        Set(Port+1,"test");
+        long ticket=generation;
+        routeDeadline=Now;
+        UpdateMode(null);
+        Assert(approved==0 && !Active(ticket),"late controller heartbeat cannot revive old lease");
+        var front=new TcpListener(IPAddress.Loopback,0);
+        var back=new TcpListener(IPAddress.Loopback,0);
+        front.Start(); back.Start();
+        try {
+            int port=((IPEndPoint)back.LocalEndpoint).Port;
+            Set(port,"test");
+            Assert(until-Now<=LeaseMs && admitUntil-Now<=AdmissionMs,"lease bounds");
+            long epoch=blockedEpoch;
+            admitUntil=Now;
+            using(var a=new TcpClient()) {
+                a.Connect((IPEndPoint)front.LocalEndpoint);
+                a.ReceiveTimeout=1500;
+                Forward(front.AcceptTcpClient());
+                a.GetStream().WriteByte(123);
+                Thread.Sleep(180);
+                Assert(!back.Pending(),"stale admission reached backend");
+                Set(port,"test");
+                Assert(SpinWait.SpinUntil(()=>back.Pending(),1200),"renewal did not resume");
+                using(var b=back.AcceptTcpClient()) {
+                    b.ReceiveTimeout=1500;
+                    Assert(b.GetStream().ReadByte()==123,"renewed stream");
+                    until=Now; Expire(null);
+                    Assert(approved==0 && !Live(epoch) && a.GetStream().ReadByte()==-1 &&
+                        b.GetStream().ReadByte()==-1,"lease did not close both ends");
+                }
+            }
+            using(var a=new TcpClient()) {
+                Set(port,"test"); admitUntil=Now;
+                a.Connect((IPEndPoint)front.LocalEndpoint);
+                a.ReceiveTimeout=1500;
+                Forward(front.AcceptTcpClient());
+                UpdateMode("network changed"); UpdateMode(null); Set(port,"test");
+                Thread.Sleep(180);
+                Assert(!back.Pending() && a.GetStream().ReadByte()==-1,"queued connection survived block");
+            }
+            Set(0,"test");
+            Console.WriteLine("PASS admission hold, renewal, both sockets closed, no stale reuse, selector and controller");
+        } finally {front.Stop();back.Stop();}
     }
     static int Main(string[] args) {
         string ready="{\"ipv6\":false,\"mode\":\"rule\",\"tun\":{\"enable\":true,\"device\":\"Mihomo\",\"auto-route\":true,\"strict-route\":true}}";
@@ -449,6 +562,7 @@ static class HomeCheck {
         Expire(null);
         Assert(approved==0,"expiry");
         Console.WriteLine("PASS scheduling, validation, close existing socket and expiry");
+        TestGate();
         return 0;
     }
 #else
@@ -470,7 +584,10 @@ static class HomeCheck {
                 }
             }
             Set(0,"starting");
-            using (var watchdog = new Timer(Expire,null,1000,1000)) {
+            System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged += delegate {
+                lock(Sync) if(enabled) UpdateMode("network changed");
+            };
+            using (var watchdog = new Timer(Expire,null,200,200)) {
                 new Thread(Modes) { IsBackground=true }.Start();
                 new Thread(CheckLoop) { IsBackground=true }.Start();
                 while (true) {
