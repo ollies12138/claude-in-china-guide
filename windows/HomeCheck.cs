@@ -94,7 +94,7 @@ static class HomeCheck {
                 || g.all.Length < 2 || g.all.Length > 9 || g.all[0] != "REJECT"
                 || !g.now.StartsWith("Path-",StringComparison.Ordinal)) return 0;
             int index = Array.IndexOf(g.all,g.now);
-            return index > 0 ? Port + index : 0;
+            return index > 0 && g.now == "Path-" + index ? Port + index : 0;
         }
     }
     public class Group {
@@ -142,7 +142,7 @@ static class HomeCheck {
                     string failure = Verify(port);
                     if (failure != null) Set(0,failure);
                     else if (Selected() != port) Set(0,"path changed");
-                    else Set(port,"verified " + Expected + " path " + (port-Port));
+                    else Set(port,"verified path " + (port-Port));
                 }
             } catch (Exception ex) { Set(0,"check failed " + ex.GetType().Name); }
             Thread.Sleep(approved == 0 ? 5000 : 15000);
