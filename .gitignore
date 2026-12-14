@@ -19,3 +19,6 @@
 !/tests/smoke.cjs
 !/Start.cmd
 !/windows/Assistant.cs
+!/CoworkIdle.cs
+!/CoworkIdle.cmd
+!/CoworkIdle.md

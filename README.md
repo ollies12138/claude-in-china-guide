@@ -73,6 +73,8 @@ iPhone 请告诉我每一步点哪里，等我确认结果，别把电脑结果�
 | [iPhone · 小火箭](docs/iphone.md) | 在固定出口节点的「代理通过」里选择中转 | 首页选中固定出口，切换 Wi-Fi 和蜂窝后分别验收 |
 | [两端都要做](docs/verify.md) | 打开 [IP Coffee 检测页](https://ip.net.coffee/claude/) | 核对实际 IP，不能只看地区和评分 |
 
+**Windows 可选功能**　[退出 Claude 后清理空闲的 Cowork 服务](CoworkIdle.md)。独立安装，连续空闲三分钟后复查并请求正常停止。监测程序不会自行打开 Claude。
+
 ### 为什么叫「半稳定」
 
 | 能力 | 电脑方案 | 手机方案 |
