@@ -38,9 +38,9 @@ function main(config) {
   for (const key of ["proxy-providers","rule-providers","sub-rules","tunnels","hosts","script"])
     delete config[key];
   if (paths.length) {
-    config["proxy-groups"].push({name:"Home-Pick",type:"url-test",proxies:["REJECT"].concat(paths),
-      url:"https://cp.cloudflare.com/generate_204","expected-status":204,interval:90,
-      timeout:10000,tolerance:150,lazy:false,"disable-udp":true});
+    // The local worker probes one complete route at a time. No group health timer.
+    config["proxy-groups"].push({name:"Home-Pick",type:"select",proxies:["REJECT"].concat(paths),
+      "disable-udp":true});
     nodes.push({name:"Home",type:"http",server:"127.0.0.1",port:18740,
       username:"gate",password:settings.key,udp:false});
   } else {

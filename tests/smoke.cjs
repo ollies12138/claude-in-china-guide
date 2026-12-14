@@ -34,8 +34,8 @@ for(let mask=0;mask<256;mask++){
   assert(cfg.proxies.every(p=>p.udp===false));
   if(!mask){assert.equal(pick.name,'Home');assert.deepEqual(pick.proxies,['REJECT']);continue;}
   assert.equal(pick.name,'Home-Pick');
-  assert.equal(pick.type,'url-test');
-  assert.equal(pick['expected-status'],204);
+  assert.equal(pick.type,'select');
+  for(const opt of ['url','interval','lazy','tolerance','expected-status']) assert(!(opt in pick));
   assert.equal(pick.proxies.length,present.length+1);
   assert.equal(cfg.proxies.at(-1).server,'127.0.0.1');
   assert.equal(cfg.proxies.at(-1).port,18740);
