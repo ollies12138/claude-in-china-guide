@@ -1,0 +1,20 @@
+# Do not commit generated files or logs.
+*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/AGENTS.md
+!/docs/
+!/docs/windows.md
+!/docs/iphone.md
+!/docs/verify.md
+!/docs/faq.md
+!/windows/
+!/windows/HomeCheck.cs
+!/windows/Setup.ps1
+!/windows/profile.js
+!/examples/
+!/examples/iphone.conf
+!/tests/
+!/tests/smoke.cjs
+!/Start.cmd
