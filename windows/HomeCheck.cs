@@ -264,11 +264,6 @@ static class HomeCheck {
     }
 
     const string Business="Home", ProbeUser="gate";
-#if TASK_ACTIVATION || LOCAL_ACTIVATION
-    const bool RequireFence=true;
-#else
-    const bool RequireFence=false;
-#endif
     // The verified route can serve CA metadata between checks. Before the
     // first approval, only the current probe may lend its candidate.
     static readonly Semaphore Slots=new Semaphore(4,4);
@@ -469,47 +464,27 @@ static class HomeCheck {
         using(var f=File.Open(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
             return BitConverter.ToString(sha.ComputeHash(f)).Replace("-","");
     }
-    static readonly string WorkerName=Path.GetFileNameWithoutExtension(System.Reflection.Assembly.GetExecutingAssembly().Location);
-    const string PolicyKey=@"SOFTWARE\ResidentialRouteProtection";
-    static bool MonitorPresent() {
-        var path=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            @"CoworkIdleMonitor\CoworkIdleMonitor.exe");
-        foreach(var p in Process.GetProcessesByName("CoworkIdleMonitor"))using(p)
-            if(String.Equals(p.MainModule.FileName,path,StringComparison.OrdinalIgnoreCase))return true;
-        return false;
+    // The gate is local to the selected profile. Never start tasks or change system routing.
+    static bool ControllerMatches(uint server) {
+        var cores=Process.GetProcessesByName("verge-mihomo");
+        try {return cores.Length==1 && cores[0].Id==server && server!=0;}
+        finally {foreach(var core in cores)core.Dispose();}
     }
     static string Protection(uint server) {
-        using(var root=Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine,Microsoft.Win32.RegistryView.Registry64))
-        using(var policy=root.OpenSubKey(PolicyKey)) {
-            if(policy==null) return RequireFence?"fence not armed":null;
-            if(Object.Equals(policy.GetValue("Mode"),"Daily"))return "daily mode";
-            if(!Object.Equals(policy.GetValue("Mode"),"Dedicated"))return "not dedicated";
-            if(!Object.Equals(policy.GetValue("Gate"),WorkerName))return "wrong guard";
-            using(var service=Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\CoworkVMService")) {
-                if(service==null || !Object.Equals(service.GetValue("Start"),3) ||
-                    !Object.Equals(service.GetValue("PackageFullName"),policy.GetValue("Package")))return "service changed";
-            }
-            using(var startup=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
-              @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData\Claude_pzs8sxrjxfjjc\ClaudeStartup"))
-                if(startup==null || !Object.Equals(startup.GetValue("State"),0))return "startup changed";
-            using(var win=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
-              @"Software\Microsoft\Windows\CurrentVersion\Internet Settings"))
-                if(win==null || !Object.Equals(win.GetValue("ProxyEnable",0),0) ||
-                    !String.IsNullOrEmpty(win.GetValue("AutoConfigURL") as string))return "system proxy";
+        if(!ControllerMatches(server))return "controller changed";
+        using(var win=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+            @"Software\Microsoft\Windows\CurrentVersion\Internet Settings"))
+            if(win==null || !Object.Equals(win.GetValue("ProxyEnable",0),0) ||
+                !String.IsNullOrEmpty(win.GetValue("AutoConfigURL") as string))return "system proxy";
+        // Existing installations can pin the reviewed TUN-on profile without an administrator task.
+        var pin=Path.Combine(Home,"profile.sha256");
+        if(File.Exists(pin)){
             var cfg=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                 @"io.github.clash-verge-rev.clash-verge-rev\clash-verge.yaml");
-            if(!Object.Equals(policy.GetValue("Profile"),HashFile(cfg)))return "profile changed";
-            using(var run=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
-                if(run==null || !Object.Equals(run.GetValue("CoworkIdleMonitor"),policy.GetValue("MonitorRun")))return "monitor changed";
-            if(!MonitorPresent())return "monitor missing";
-            var gui=new FileInfo((string)policy.GetValue("Client"));
-            if(!gui.Exists || !Object.Equals(policy.GetValue("ClientStamp"),gui.LastWriteTimeUtc.Ticks.ToString()))return "client changed";
-            if(!Object.Equals(policy.GetValue("ControllerPid"),server.ToString()))return "controller restarted";
-            string core=(string)policy.GetValue("CoreReference");
-            var info=new FileInfo(core);
-            if(!info.Exists || !Object.Equals(policy.GetValue("ReferenceStamp"),info.LastWriteTimeUtc.Ticks.ToString()))return "core changed";
-            return null;
+            if(!String.Equals(File.ReadAllText(pin).Trim(),HashFile(cfg),StringComparison.OrdinalIgnoreCase))
+                return "profile changed";
         }
+        return null;
     }
     public class RuleSet {public RuleEntry[] rules {get;set;}}
     public class RuleEntry {public string type {get;set;} public string payload {get;set;} public string proxy {get;set;}}
@@ -551,53 +526,6 @@ static class HomeCheck {
         var rs=new JavaScriptSerializer().Deserialize<RuleSet>(Request("/rules",null,1300,out ruleServer));
         return controller==ruleServer && SafeRules(rs.rules)?Protection(controller):"rules changed";
     }
-    // A local operator may opt in at build time. No startup prompt on an
-    // already-active tunnel. Only an observed OFF can queue a new request.
-#if TASK_ACTIVATION || LOCAL_ACTIVATION || SELF_TEST
-    sealed class ActivationEdge {
-        bool waiting;
-        public bool Observe(string reason) {
-            if(reason=="TUN off"){waiting=true;return false;}
-            if(reason=="TUN routes" || reason=="TUN settings" || reason=="controller unavailable")return false;
-            bool request=waiting && (reason=="fence not armed" || reason=="daily mode");
-            waiting=false;
-            return request;
-        }
-    }
-#endif
-#if TASK_ACTIVATION || LOCAL_ACTIVATION
-    static readonly ActivationEdge Edge=new ActivationEdge();
-    static int prompting;
-    static void OfferActivation(string reason) {
-        if(!Edge.Observe(reason) || Interlocked.CompareExchange(ref prompting,1,0)!=0)return;
-        ThreadPool.QueueUserWorkItem(delegate {
-            try {
-                if(Ready()!=reason)return;
-#if TASK_ACTIVATION
-                // A single fixed task. No arguments from the profile, no elevation fallback.
-                var request=new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"schtasks.exe"),
-                    @"/Run /TN \ResidentialRoute-Activate"){
-                    UseShellExecute=false, CreateNoWindow=true, WorkingDirectory=Environment.SystemDirectory
-                };
-                using(var child=Process.Start(request))if(child!=null)child.WaitForExit(10000);
-#else
-                // Pin both files at build time and keep them locked through the prompt.
-                using(var shell=File.Open(LocalActivation.Shell,FileMode.Open,FileAccess.Read,FileShare.Read))
-                using(var script=File.Open(LocalActivation.Menu,FileMode.Open,FileAccess.Read,FileShare.Read)) {
-                    if(HashFile(LocalActivation.Shell)!=LocalActivation.ShellHash ||
-                       HashFile(LocalActivation.Menu)!=LocalActivation.MenuHash)return;
-                    var start=new ProcessStartInfo(LocalActivation.Shell,
-                        "-NoProfile -File \""+LocalActivation.Menu+"\" -Activate"){
-                        UseShellExecute=true, Verb="runas", WorkingDirectory=Environment.SystemDirectory
-                    };
-                    using(var child=Process.Start(start))if(child!=null)child.WaitForExit();
-                }
-#endif
-            } catch(Exception) { /* Cancel or failure leaves the gate closed. */ }
-            finally {Interlocked.Exchange(ref prompting,0);}
-        });
-    }
-#endif
     static void PollMode() {
         long ticket, epoch;
         int port;
@@ -610,9 +538,6 @@ static class HomeCheck {
                !StillSelected(approvedGroup,group,port-Port)) reason="selector changed";
             UpdateMode(reason);
         }
-#if TASK_ACTIVATION || LOCAL_ACTIVATION
-        OfferActivation(reason);
-#endif
     }
     static void Modes() {
         for(;;) {
@@ -848,16 +773,7 @@ static class HomeCheck {
     }
     static int Main(string[] args) {
         string ready="{\"ipv6\":false,\"mode\":\"rule\",\"tun\":{\"enable\":true,\"device\":\"Mihomo\",\"auto-route\":true,\"strict-route\":true}}";
-        var edge=new ActivationEdge();
-        Assert(!edge.Observe("fence not armed"),"no startup activation");
-        Assert(!edge.Observe("TUN off") && !edge.Observe("TUN routes") &&
-               edge.Observe("fence not armed") && !edge.Observe("fence not armed"),"one offer");
-        Assert(!edge.Observe("TUN off") && edge.Observe("daily mode"),"return from daily");
-        foreach(string denied in new string[]{null,"not dedicated","profile changed","rules changed"}) {
-            edge.Observe("TUN off");
-            Assert(!edge.Observe(denied) && !edge.Observe("daily mode"),"no implicit rearm");
-        }
-        Console.WriteLine("PASS activation edge, cancellation, restart and policy changes");
+        Assert(!ControllerMatches(0),"invalid controller");
         Assert(Evaluate(ready,()=>true)==null && Evaluate(ready,()=>false)!=null,"route lost");
         Assert(Evaluate(ready.Replace("true","false"),()=>true)!=null,"off");
         Assert(Evaluate(ready.Replace("false","true"),()=>true)!=null,"IPv6 enabled");

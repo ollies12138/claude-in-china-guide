@@ -88,3 +88,13 @@ assert(ios.indexOf('DOMAIN-SUFFIX,claude.ai,HOME')<ios.indexOf('GEOIP,CN,DIRECT'
 assert(!ios.some(l=>l.startsWith('FINAL,DIRECT')));
 if(process.argv[2]==='--fixture') process.stdout.write(JSON.stringify(render(labels.map(node))));
 else console.log('PASS: 256 relay subsets, strict Trojan, held relays, deny cases, iPhone text checks. No network requests.');
+
+// A paused TUN must never require a machine-wide recovery step.
+const scopeRoot=path.resolve(__dirname,'..');
+const scopeRead=name=>fs.readFileSync(path.join(scopeRoot,name),'utf8');
+assert.equal(fs.existsSync(path.join(scopeRoot,'RouteTask.ps1')),false);
+assert.doesNotMatch(scopeRead('windows/HomeCheck.cs'),/schtasks|TASK_ACTIVATION|LOCAL_ACTIVATION|ResidentialRouteProtection/i);
+assert.doesNotMatch(scopeRead('TunFence.cs'),/MachineRules|LockKey|FWP_MATCH_NOT_EQUAL|mode=="Arm"/);
+assert.match(scopeRead('TunFence.cs'),/ProgramId\(desktop\),ProgramId\(worker\)/);
+assert.doesNotMatch(scopeRead('Protection.ps1'),/Write-Mode|Invoke-FenceBinary|Set-NetFirewallProfile/);
+console.log('PASS no machine lock or activation task, application filters retained');

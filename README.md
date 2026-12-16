@@ -16,7 +16,7 @@ Windows 用 Clash，iPhone 用小火箭。国内和局域网流量按规则直�
 
 两端都要做[出口、DNS 和 WebRTC 验收](docs/verify.md)。出口不符或无法确认时，先退出相关应用，再看[排查与回退](docs/faq.md)。切换网络前先保存工作，避免同时开启两套 TUN。
 
-Windows 还可选择[双模式与系统阻断](Network-Modes.md)或[退出后清理 Cowork](CoworkIdle.md)。系统阻断会影响整台电脑，请先了解恢复方法。
+Windows 可查看[双模式与桌面保护](Network-Modes.md)和[退出后清理 Cowork](CoworkIdle.md)。
 
 ## 交给 Codex
 
