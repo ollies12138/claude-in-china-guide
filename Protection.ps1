@@ -2,7 +2,7 @@
 # Run from the local console. No client starts, adapter changes or proxy edits.
 [CmdletBinding()]
 param(
-    [ValidateSet('Audit','Test','Arm','Seal','Check','Daily','Rollback','StartupOff')]
+    [ValidateSet('Audit','Test','Activate','Arm','Seal','Check','Daily','Rollback','StartupOff')]
     [string]$Mode='Audit',
     [int[]]$ProxyPorts=@()
 )
@@ -15,11 +15,12 @@ $gate='HomeCheck'
 $first=18740
 $managed='Home'
 function Assert-Protection($Ok,[string]$Message) {if(!$Ok){throw $Message}}
-function Get-Transition([string]$Action,[bool]$Other,[bool]$Tun,[bool]$Busy,[string]$Previous) {
-    if($Busy -or $Other){return 'Denied'}
+function Get-Transition([string]$Action,[bool]$Routed,[bool]$Tun,[bool]$Busy,[string]$Previous) {
+    if($Busy){return 'Denied'}
     if($Action -eq 'Daily' -and !$Tun){return 'Daily'}
     if($Action -eq 'Arm' -and !$Tun){return 'Armed'}
-    if($Action -eq 'Seal' -and $Tun -and $Previous -in 'Armed','Dedicated'){return 'Dedicated'}
+    if($Action -eq 'Activate' -and $Tun -and $Routed -and $Previous -in '','Daily'){return 'Dedicated'}
+    if($Action -eq 'Seal' -and $Tun -and $Routed -and $Previous -in 'Armed','Dedicated'){return 'Dedicated'}
     return 'Denied'
 }
 function Invoke-FenceBinary([string]$Action,[string]$Path) {
@@ -33,17 +34,26 @@ function Invoke-FenceBinary([string]$Action,[string]$Path) {
     } finally {if(Test-Path -LiteralPath $binary -PathType Leaf){Remove-Item -LiteralPath $binary -Force}}
 }
 if($Mode -eq 'Test'){
-    foreach($action in 'Arm','Seal','Daily','Crash','Wake'){
-        foreach($other in $true,$false){foreach($tun in $true,$false){foreach($busy in $true,$false){
-            $next=Get-Transition $action $other $tun $busy 'Armed'
-            if($busy -or $other -or $action -in 'Crash','Wake'){Assert-Protection ($next -eq 'Denied') 'Implicit transition'}
-            elseif($action -eq 'Seal'){Assert-Protection (($next -eq 'Dedicated') -eq $tun) 'Seal'}
-            else{Assert-Protection (($next -eq 'Denied') -eq $tun) 'Mode conflict'}
-        }}}
+    $cases=0
+    foreach($action in 'Arm','Seal','Activate','Daily','Crash','Wake'){
+        foreach($previous in '','Daily','Armed','Dedicated','Unknown'){
+            foreach($route in $true,$false){foreach($tun in $true,$false){foreach($busy in $true,$false){
+                $expected='Denied'
+                if(!$busy){
+                    if(!$tun -and $action -eq 'Arm'){$expected='Armed'}
+                    if(!$tun -and $action -eq 'Daily'){$expected='Daily'}
+                    if($tun -and $route){
+                        if($action -eq 'Activate' -and $previous -in 'Daily',''){$expected='Dedicated'}
+                        if($action -eq 'Seal' -and $previous -in 'Armed','Dedicated'){$expected='Dedicated'}
+                    }
+                }
+                Assert-Protection ((Get-Transition $action $route $tun $busy $previous) -eq $expected) 'Unexpected transition'
+                $cases++
+            }}}
+        }
     }
-    Assert-Protection ((Get-Transition Seal $false $true $false Daily) -eq 'Denied') 'Unarmed'
     Invoke-FenceBinary PlanTest ''
-    Write-Output 'PASS 41 isolated mode tests'
+    Write-Output "PASS $cases isolated mode tests"
     return
 }
 $admin=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -53,12 +63,19 @@ function Write-Mode([string]$Value) {
     New-ItemProperty -LiteralPath $policy -Name Mode -Value $Value -PropertyType String -Force|Out-Null
 }
 function Get-Scene {
-    $adapters=@(Get-NetAdapter | Where-Object Status -eq Up)
-    $other=@($adapters|Where-Object {$_.Name -eq 'tun0' -or ($_.Name -ne 'Mihomo' -and $_.InterfaceDescription -match 'Wintun|WireGuard|TAP-Windows|TUN Adapter')})
+    $adapter=@(Get-NetAdapter | Where-Object {$_.Name -eq 'Mihomo' -and $_.Status -eq 'Up'})
+    $tun=$adapter.Count -eq 1
+    $routed=$tun
+    if($tun){
+        foreach($dst in '1.1.1.1','8.8.8.8'){
+            $routes=@(Find-NetRoute -RemoteIPAddress $dst -ErrorAction Stop)
+            if(!$routes.Count -or @($routes|Where-Object InterfaceIndex -ne $adapter[0].ifIndex).Count){$routed=$false}
+        }
+    }
     $clients=@(Get-Process|Where-Object {$_.ProcessName -match '^(claude|cowork|anthropic)' -and $_.ProcessName -notin 'CoworkIdleMonitor','CoworkIdleTool'})
     $cli=@(Get-CimInstance Win32_Process -Filter "Name='node.exe' OR Name='bun.exe'"|Where-Object {$_.CommandLine -match '@anthropic-ai[\\/]claude-code|[\\/]claude-code[\\/]'})
     $state=Get-ItemProperty -LiteralPath $policy -ErrorAction SilentlyContinue
-    [pscustomobject]@{Other=($other.Count -gt 0);Tun=('Mihomo' -in $adapters.Name);Busy=($clients.Count+$cli.Count -gt 0 -or (Get-Service CoworkVMService).Status -ne 'Stopped');Previous=[string]$state.Mode}
+    [pscustomobject]@{Routed=$routed;Tun=$tun;Busy=($clients.Count+$cli.Count -gt 0 -or (Get-Service CoworkVMService).Status -ne 'Stopped');Previous=[string]$state.Mode}
 }
 if($Mode -eq 'Rollback'){
     # Explicit emergency escape, also works after removal of the app or core.
@@ -69,7 +86,7 @@ if($Mode -eq 'Rollback'){
 }
 $scene=Get-Scene
 if($Mode -eq 'Daily'){
-    Assert-Protection ((Get-Transition Daily $scene.Other $scene.Tun $scene.Busy $scene.Previous) -eq 'Daily') 'Exit protected apps, wait for idle cleanup and close both TUNs.'
+    Assert-Protection ((Get-Transition Daily $scene.Routed $scene.Tun $scene.Busy $scene.Previous) -eq 'Daily') 'Exit protected apps, wait for idle cleanup and close the dedicated TUN.'
     Write-Mode Daily
     Invoke-FenceBinary Daily ''
     Write-Output 'Machine lock removed. Daily network can now be selected manually.'
@@ -102,11 +119,11 @@ $rtc=@(foreach($vendor in 'Microsoft\Edge','Google\Chrome'){
     })
     if($v.Count -gt 0 -and $v[0] -eq 'disable_non_proxied_udp'){$true}
 })
-[pscustomobject]@{BrowserUdpRestrictionsFound=$rtc.Count;Mode=$scene.Previous;OtherTunnel=$scene.Other;DedicatedTunnel=$scene.Tun;ClientsOrService=$scene.Busy;StartupOff=$quiet;Monitor=$watch;SystemProxyOff=$noProxy;Admin=$admin}
+[pscustomobject]@{BrowserUdpRestrictionsFound=$rtc.Count;Mode=$scene.Previous;DedicatedRoutes=$scene.Routed;DedicatedTunnel=$scene.Tun;ClientsOrService=$scene.Busy;StartupOff=$quiet;Monitor=$watch;SystemProxyOff=$noProxy;Admin=$admin}
 if($Mode -eq 'Audit'){return}
 Assert-Protection $quiet 'Startup check failed. Inspect Windows startup apps, services and scheduled tasks.'
 if($Mode -eq 'StartupOff'){return}
-Assert-Protection ($watch -and $noProxy -and !$scene.Other) 'Check monitor, other TUNs, system proxy and PAC.'
+Assert-Protection ($watch -and $noProxy) 'Check monitor, system proxy and PAC.'
 Assert-Protection ($ProxyPorts.Count -gt 0 -and $ProxyPorts -notcontains $first) 'Specify actual competing loopback proxy ports.'
 $cores=@(Get-Process verge-mihomo)
 Assert-Protection ($cores.Count -eq 1 -and $cores[0].Path) 'Expected one readable core.'
@@ -114,6 +131,11 @@ $core=$cores[0].Path
 $gui=@(Get-Process clash-verge)
 Assert-Protection ($gui.Count -eq 1 -and $gui[0].Path) "Expected one readable desktop client."
 $client=$gui[0].Path
+if($Mode -eq 'Activate'){
+    $install=Split-Path -Parent $client
+    Assert-Protection ($install.StartsWith(($env:ProgramFiles+'\'),[StringComparison]::OrdinalIgnoreCase) -and
+        $core -eq (Join-Path $install 'verge-mihomo.exe')) 'Automatic activation requires a system installation with a paired core.'
+}
 $cfg=Join-Path $env:APPDATA 'io.github.clash-verge-rev.clash-verge-rev\clash-verge.yaml'
 $hash=(Get-FileHash -LiteralPath $cfg -Algorithm SHA256).Hash
 $body=[IO.File]::ReadAllText($cfg)
@@ -130,22 +152,22 @@ foreach($port in $first,($first+9)){
 & "$PSScriptRoot\Manage-TunFence.ps1" -Mode Check -ProxyPorts $ProxyPorts
 $scene=Get-Scene
 if($Mode -ne 'Check'){
-    $next=Get-Transition $Mode $scene.Other $scene.Tun $scene.Busy $scene.Previous
-    Assert-Protection ($next -ne 'Denied') 'Wrong transition, active client or conflicting TUN.'
+    $next=Get-Transition $Mode $scene.Routed $scene.Tun $scene.Busy $scene.Previous
+    Assert-Protection ($next -ne 'Denied') 'Wrong transition, active client or missing dedicated routes.'
     Write-Mode Armed
-    if($Mode -eq 'Arm'){Invoke-FenceBinary Arm $core}
+    if($Mode -in 'Arm','Activate'){Invoke-FenceBinary Arm $core}
 }
 Invoke-FenceBinary Inspect $core
 if($Mode -eq 'Arm'){Write-Output 'Persistent lock active. Enable the dedicated TUN manually, then Seal.';return}
 Assert-Protection ($hash -eq (Get-FileHash -LiteralPath $cfg -Algorithm SHA256).Hash) 'Profile changed while checking.'
 $baseline=@{Client=$client;ClientStamp=(Get-Item -LiteralPath $client).LastWriteTimeUtc.Ticks.ToString();Profile=$hash;MonitorRun=$monRun;Package=$pkg[0].PackageFullName;Gate=$gate;Core=$core;CoreStamp=(Get-Item -LiteralPath $core).LastWriteTimeUtc.Ticks.ToString()}
-if($Mode -eq 'Seal'){
+if($Mode -in 'Seal','Activate'){
     $again=Get-Scene
-    Assert-Protection (!$again.Busy -and !$again.Other -and $again.Tun) 'Mode changed while checking.'
+    Assert-Protection (!$again.Busy -and $again.Routed -and $again.Tun -and $again.Previous -eq 'Armed') 'Mode changed while checking.'
     foreach($name in $baseline.Keys){New-ItemProperty -LiteralPath $policy -Name $name -Value $baseline[$name] -PropertyType String -Force|Out-Null}
     Write-Mode Dedicated
 }
 $stored=Get-ItemProperty -LiteralPath $policy
-Assert-Protection ($scene.Tun -and $stored.Mode -eq 'Dedicated') 'Dedicated mode not active.'
+Assert-Protection ($scene.Tun -and $scene.Routed -and $stored.Mode -eq 'Dedicated') 'Dedicated mode not active.'
 foreach($name in $baseline.Keys){Assert-Protection ($stored.$name -eq $baseline[$name]) 'Baseline changed. Re-check with clients closed.'}
 Write-Output 'Dedicated policy checks passed. Wait for a fresh verified exit before use.'

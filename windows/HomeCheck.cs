@@ -253,7 +253,11 @@ static class HomeCheck {
     }
 
     const string Business="Home", ProbeUser="gate";
+#if LOCAL_ACTIVATION
+    const bool RequireFence=true;
+#else
     const bool RequireFence=false;
+#endif
     // Only a single in-flight probe lends its authenticated candidate to the
     // local certificate fetcher. Never relay arbitrary CONNECTs or client headers.
     static readonly Semaphore Slots=new Semaphore(4,4);
@@ -406,7 +410,8 @@ static class HomeCheck {
             foreach(var addr in props.UnicastAddresses) {
                 if(addr.Address.Equals(IPAddress.Parse("198.18.0.1"))) v4=true;
             }
-            return v4 && props.GetIPv4Properties().Index==RouteFor("1.1.1.1");
+            int nicIndex=props.GetIPv4Properties().Index;
+            return v4 && nicIndex==RouteFor("1.1.1.1") && nicIndex==RouteFor("8.8.8.8");
         }
         return false;
     }
@@ -423,14 +428,6 @@ static class HomeCheck {
     static bool StillSelected(Group previous,Group current,int index) {
         return previous!=null && current!=null && Same(previous,current) &&
             index>0 && index<current.all.Length && current.now==current.all[index];
-    }
-    static bool ConflictingTun() {
-        foreach(var n in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
-            if(n.OperationalStatus==System.Net.NetworkInformation.OperationalStatus.Up &&
-               (n.Name.Equals("tun0",StringComparison.OrdinalIgnoreCase) ||
-                (n.NetworkInterfaceType==System.Net.NetworkInformation.NetworkInterfaceType.Tunnel &&
-                 !n.Name.Equals("Mihomo",StringComparison.OrdinalIgnoreCase))))return true;
-        return false;
     }
     static string HashFile(string path) {
         using(var sha=System.Security.Cryptography.SHA256.Create())
@@ -450,6 +447,7 @@ static class HomeCheck {
         using(var root=Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine,Microsoft.Win32.RegistryView.Registry64))
         using(var policy=root.OpenSubKey(PolicyKey)) {
             if(policy==null) return RequireFence?"fence not armed":null;
+            if(Object.Equals(policy.GetValue("Mode"),"Daily"))return "daily mode";
             if(!Object.Equals(policy.GetValue("Mode"),"Dedicated"))return "not dedicated";
             if(!Object.Equals(policy.GetValue("Gate"),WorkerName))return "wrong guard";
             using(var service=Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\CoworkVMService")) {
@@ -513,11 +511,47 @@ static class HomeCheck {
     static string Ready() {
         string reason=Evaluate(Request("/configs",null,1300),TunRoutes);
         if(reason!=null)return reason;
-        if(ConflictingTun() || RouteFor("1.1.1.1")!=RouteFor("8.8.8.8"))return "TUN conflict";
-        reason=Protection();if(reason!=null)return reason;
         var rs=new JavaScriptSerializer().Deserialize<RuleSet>(Request("/rules",null,1300));
-        return SafeRules(rs.rules)?null:"rules changed";
+        return SafeRules(rs.rules)?Protection():"rules changed";
     }
+    // A local operator may opt in at build time. No startup prompt on an
+    // already-active tunnel. Only an observed OFF can queue a new request.
+#if LOCAL_ACTIVATION || SELF_TEST
+    sealed class ActivationEdge {
+        bool waiting;
+        public bool Observe(string reason) {
+            if(reason=="TUN off"){waiting=true;return false;}
+            if(reason=="TUN routes" || reason=="TUN settings" || reason=="controller unavailable")return false;
+            bool request=waiting && (reason=="fence not armed" || reason=="daily mode");
+            waiting=false;
+            return request;
+        }
+    }
+#endif
+#if LOCAL_ACTIVATION
+    static readonly ActivationEdge Edge=new ActivationEdge();
+    static int prompting;
+    static void OfferActivation(string reason) {
+        if(!Edge.Observe(reason) || Interlocked.CompareExchange(ref prompting,1,0)!=0)return;
+        ThreadPool.QueueUserWorkItem(delegate {
+            try {
+                if(Ready()!=reason)return;
+                // Pin both files at build time and keep them locked through the prompt.
+                using(var shell=File.Open(LocalActivation.Shell,FileMode.Open,FileAccess.Read,FileShare.Read))
+                using(var script=File.Open(LocalActivation.Menu,FileMode.Open,FileAccess.Read,FileShare.Read)) {
+                    if(HashFile(LocalActivation.Shell)!=LocalActivation.ShellHash ||
+                       HashFile(LocalActivation.Menu)!=LocalActivation.MenuHash)return;
+                    var start=new ProcessStartInfo(LocalActivation.Shell,
+                        "-NoProfile -File \""+LocalActivation.Menu+"\" -Activate"){
+                        UseShellExecute=true, Verb="runas", WorkingDirectory=Environment.SystemDirectory
+                    };
+                    using(var child=Process.Start(start))if(child!=null)child.WaitForExit();
+                }
+            } catch(Exception) { /* Cancel or failure leaves the gate closed. */ }
+            finally {Interlocked.Exchange(ref prompting,0);}
+        });
+    }
+#endif
     static void PollMode() {
         long ticket, epoch;
         int port;
@@ -530,6 +564,9 @@ static class HomeCheck {
                !StillSelected(approvedGroup,group,port-Port)) reason="selector changed";
             UpdateMode(reason);
         }
+#if LOCAL_ACTIVATION
+        OfferActivation(reason);
+#endif
     }
     static void Modes() {
         for(;;) {
@@ -752,6 +789,16 @@ static class HomeCheck {
     }
     static int Main(string[] args) {
         string ready="{\"ipv6\":false,\"mode\":\"rule\",\"tun\":{\"enable\":true,\"device\":\"Mihomo\",\"auto-route\":true,\"strict-route\":true}}";
+        var edge=new ActivationEdge();
+        Assert(!edge.Observe("fence not armed"),"no startup activation");
+        Assert(!edge.Observe("TUN off") && !edge.Observe("TUN routes") &&
+               edge.Observe("fence not armed") && !edge.Observe("fence not armed"),"one offer");
+        Assert(!edge.Observe("TUN off") && edge.Observe("daily mode"),"return from daily");
+        foreach(string denied in new string[]{null,"not dedicated","profile changed","rules changed"}) {
+            edge.Observe("TUN off");
+            Assert(!edge.Observe(denied) && !edge.Observe("daily mode"),"no implicit rearm");
+        }
+        Console.WriteLine("PASS activation edge, cancellation, restart and policy changes");
         Assert(Evaluate(ready,()=>true)==null && Evaluate(ready,()=>false)!=null,"route lost");
         Assert(Evaluate(ready.Replace("true","false"),()=>true)!=null,"off");
         Assert(Evaluate(ready.Replace("false","true"),()=>true)!=null,"IPv6 enabled");
