@@ -19,6 +19,11 @@ for(let mask=0;mask<256;mask++){
   const present=labels.filter((_,i)=>mask & (1<<i));
   const cfg=render(['Other',...present].reverse().map(node));
   const [pick,global]=cfg['proxy-groups'];
+  assert.equal(cfg['allow-lan'],false);
+  assert.equal(cfg.rules[4],'PROCESS-NAME,cowork-svc.exe,Home');
+  assert.deepEqual(cfg.rules.slice(5,8),['c.pki.goog','i.pki.goog','crl.pki.goog'].map(h=>
+    'AND,((DOMAIN,'+h+'),(DST-PORT,80),(NETWORK,TCP)),CertFetch'));
+  assert.deepEqual(cfg.proxies.at(-1),{name:'CertFetch',type:'http',server:'127.0.0.1',port:18749,udp:false});
   assert.equal(cfg.mode,'rule');
   assert.equal(cfg.ipv6,false);
   assert.equal(cfg.dns.ipv6,false);
@@ -32,15 +37,15 @@ for(let mask=0;mask<256;mask++){
   assert.deepEqual(cfg.dns.fallback,[]);
   assert.equal(pick.proxies[0],'REJECT');
   assert.equal(cfg.listeners.length,present.length);
-  assert.equal(cfg.proxies.length,present.length*2+(mask?1:0));
+  assert.equal(cfg.proxies.length,1+present.length*2+(mask?1:0));
   assert(cfg.proxies.every(p=>p.udp===false));
   if(!mask){assert.equal(pick.name,'Home');assert.deepEqual(pick.proxies,['REJECT']);continue;}
   assert.equal(pick.name,'Home-Pick');
   assert.equal(pick.type,'select');
   for(const opt of ['url','interval','lazy','tolerance','expected-status']) assert(!(opt in pick));
   assert.equal(pick.proxies.length,present.length+1);
-  assert.equal(cfg.proxies.at(-1).server,'127.0.0.1');
-  assert.equal(cfg.proxies.at(-1).port,18740);
+  assert.equal(cfg.proxies.at(-2).server,'127.0.0.1');
+  assert.equal(cfg.proxies.at(-2).port,18740);
   cfg.listeners.forEach((l,i)=>{
     assert.equal(l.proxy,'Path-'+(i+1));
     assert.equal(l.proxy,pick.proxies[i+1]);

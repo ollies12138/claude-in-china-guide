@@ -200,14 +200,49 @@ static class TunFence {
         }
         return limited;
     }
+    // Separate persistent sublayer. No permit filters, no global firewall policy changes.
+    static readonly Guid LockKey=new Guid("e038ae68-c6d0-4bb2-81bc-53fea5ee2536");
+    static List<Filter> MachineRules(Condition core) {
+        Require(core.key==App && core.value.type==12);
+        core.match=10; // FWP_MATCH_NOT_EQUAL
+        var nonLoop=C(Flags,8,3,new IntPtr(1));
+        return new List<Filter>{
+            Make(0,V4,nonLoop,core,Ip(IPAddress.Parse("198.18.0.1"))),
+            Make(1,V6,nonLoop)
+        };
+    }
+    static void PlanTest() {
+        sub=LockKey;
+        var list=MachineRules(C(App,0,12,new IntPtr(1)));
+        Require(sub!=Key && list.Count==2 && list[0].count==3 && list[1].count==1);
+        foreach(var f in list) {
+            Require(f.action==0x1001 && f.flags==1 && f.sub==LockKey);
+            var first=Read<Condition>(f.conditions);
+            Require(first.key==Flags && first.match==8 && first.value.data.ToInt64()==1);
+        }
+        int size=Marshal.SizeOf(typeof(Condition));
+        var app=Read<Condition>(IntPtr.Add(list[0].conditions,size));
+        var ip=Read<Condition>(IntPtr.Add(list[0].conditions,size*2));
+        Require(list[0].layer==V4 && app.key==App && app.match==10 && ip.key==Local && ip.match==10 &&
+                ip.value.data.ToInt64()==0xc6120001L && list[1].layer==V6);
+        Console.WriteLine("PASS persistent lock layout (offline only)");
+    }
     static int Main(string[] args) {
         try {
             step=1;
             Require(IntPtr.Size==8 && Marshal.SizeOf(typeof(Filter))==200 && Marshal.SizeOf(typeof(Condition))==40);
+            if(args.Length==1 && args[0]=="PlanTest"){PlanTest();return 0;}
             Require(args.Length>=1 && args.Length<=33 && new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator));
             string mode=args[0];testing=mode=="Test";
+            bool machine=mode=="Arm" || mode=="Inspect" || mode=="Daily";
+            if(machine) {
+                Require(args.Length==(mode=="Daily"?1:2));
+                if(mode!="Daily")Require(String.Equals(Path.GetFileName(args[1]),"verge-mihomo.exe",StringComparison.OrdinalIgnoreCase)
+                    && Path.IsPathRooted(args[1]) && File.Exists(args[1]));
+                mode=mode=="Arm"?"Apply":mode=="Inspect"?"Check":"Remove";
+            }
             Require(testing || mode=="Apply" || mode=="Check" || mode=="Remove");
-            if(mode=="Apply" || mode=="Check") {
+            if(!machine && (mode=="Apply" || mode=="Check")) {
                 Require(args.Length>=2);
                 var list=new List<int>();
                 for(int i=1;i<args.Length;i++) {
@@ -217,13 +252,13 @@ static class TunFence {
                 }
                 ProxyPorts=list.ToArray();
             }
-            sub=testing ? Guid.NewGuid() : Key;
+            sub=testing ? Guid.NewGuid() : machine ? LockKey : Key;
             display=Marshal.StringToHGlobalUni(Title);heap.Add(display);
             step=2;
             var s=new Session{flags=testing?1u:0u, timeout=5000};
             Ok(FwpmEngineOpen0(IntPtr.Zero,10,IntPtr.Zero,ref s,out h));
             if(testing) return Tests()?40:0;
-            step=3;var rules=mode=="Remove" ? null : Rules();
+            step=3;var rules=mode=="Remove" ? null : machine ? MachineRules(ProgramId(args[1])) : Rules();
 
             step=4;Ok(FwpmTransactionBegin0(h,mode=="Check"?1u:0u));
             try {
@@ -233,7 +268,7 @@ static class TunFence {
                         step=6;for(int i=0;i<198;i++) if(!Delete(i)) break;
                         Ok(FwpmSubLayerDeleteByKey0(h,ref sub));
                     }
-                } else Require(mode=="Apply");
+                } else Require(mode=="Apply" || (machine && mode=="Remove"));
                 if(mode=="Apply") {
                     step=7;AddLayer();
                     foreach(var f in rules){step=50+rules.IndexOf(f);Add(f);}

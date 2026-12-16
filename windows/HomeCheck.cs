@@ -252,25 +252,118 @@ static class HomeCheck {
         return matches[0].Groups[1].Value == Expected ? null : "exit mismatch";
     }
 
+    const string Business="Home", ProbeUser="gate";
+    const bool RequireFence=false;
+    // Only a single in-flight probe lends its authenticated candidate to the
+    // local certificate fetcher. Never relay arbitrary CONNECTs or client headers.
+    static readonly Semaphore Slots=new Semaphore(4,4);
+    static int certPort;
+    static long certTicket,certUntil;
+    static bool CertHost(string host) {
+        return host=="c.pki.goog" || host=="i.pki.goog" || host=="crl.pki.goog";
+    }
+    static bool CertPath(string host,string path) {
+        return CertHost(host) && path.Length<=240 && !path.Contains("..") &&
+            !path.Contains("//") && Regex.IsMatch(path,@"^/[a-zA-Z0-9_./-]+\."+
+                (host=="i.pki.goog"?"crt":"crl")+@"\z");
+    }
+    static string Header(NetworkStream stream) {
+        var b=new StringBuilder();
+        while(b.Length<8192) {
+            int c=stream.ReadByte();
+            if(c<0 || c>126 || (c<32 && c!=13 && c!=10 && c!=9)) throw new IOException();
+            b.Append((char)c);
+            int n=b.Length;
+            if(n>=4 && c==10 && b[n-2]==13 && b[n-3]==10 && b[n-4]==13) return b.ToString();
+        }
+        throw new IOException();
+    }
+    static void Send(NetworkStream s,string text) {
+        byte[] a=Encoding.ASCII.GetBytes(text);s.Write(a,0,a.Length);
+    }
+    static bool CertLive(int port,long ticket) {
+        lock(Sync) return port>0 && certPort==port && certTicket==ticket && Now<certUntil && Active(ticket);
+    }
+    static void CertificateClient(object value) {
+        using(var client=(TcpClient)value) try {
+            client.ReceiveTimeout=2200;client.SendTimeout=1500;
+            int port;long ticket;
+            lock(Sync) { port=certPort;ticket=certTicket; }
+            if(!CertLive(port,ticket)) return;
+            var s=client.GetStream();
+            var connect=Regex.Match(Header(s),@"\ACONNECT ([a-z.]+):80 HTTP/1\.[01]\r\n");
+            string host=connect.Groups[1].Value;
+            if(!CertHost(host))return;
+            Send(s,"HTTP/1.1 200 Connection established\r\n\r\n");
+            var path=Regex.Match(Header(s),@"\AGET (/[^ ]+) HTTP/1\.[01]\r\n").Groups[1].Value;
+            if(!CertPath(host,path) || !CertLive(port,ticket))return;
+            // Build a fresh request to the pinned CA host. Never use the system
+            // proxy, cookies, redirects, or the original connection's authority.
+            var req=(HttpWebRequest)WebRequest.Create("http://"+host+path);
+            req.Proxy=new WebProxy("http://127.0.0.1:"+port,false) {
+                Credentials=new NetworkCredential(ProbeUser,key)};
+            req.AllowAutoRedirect=false;req.KeepAlive=false;req.Timeout=3500;req.ReadWriteTimeout=2500;
+            req.Headers["Proxy-Authorization"]="Basic "+Convert.ToBase64String(
+                Encoding.ASCII.GetBytes(ProbeUser+":"+key));
+            using(var res=(HttpWebResponse)req.GetResponse())
+            using(var input=res.GetResponseStream())
+            using(var file=new MemoryStream()) {
+                if(res.StatusCode!=HttpStatusCode.OK || res.ContentLength>1048576) return;
+                byte[] buf=new byte[8192];int n;
+                while((n=input.Read(buf,0,buf.Length))>0) {
+                    if(file.Length+n>1048576 || !CertLive(port,ticket))return;
+                    file.Write(buf,0,n);
+                }
+                if(file.Length<4 || file.GetBuffer()[0]!=0x30 || !CertLive(port,ticket))return;
+                // DER framing is only a size/format screen. Schannel still checks
+                // signatures, trust, expiry, revocation and the HTTPS hostname.
+                Send(s,"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: "+
+                    (path.EndsWith(".crl")?"application/pkix-crl":"application/pkix-cert")+
+                    "\r\nContent-Length: "+file.Length+"\r\n\r\n");
+                file.WriteTo(s);
+            }
+        } catch(Exception) {} finally {Slots.Release();}
+    }
+    static void Certificates(TcpListener listener) {
+        for(;;) {
+            var client=listener.AcceptTcpClient();
+            if(!Slots.WaitOne(0)) {client.Close();continue;}
+            ThreadPool.QueueUserWorkItem(CertificateClient,client);
+        }
+    }
     static string Verify(int port,long ticket) {
+        lock(Sync) {
+            if(!Active(ticket))return "mode changed";
+            certPort=port;certTicket=ticket;certUntil=Now+6500;
+        }
+        try {return Probe(port,ticket);}
+        finally {lock(Sync) certPort=0;}
+    }
+    static string Probe(int port,long ticket) {
         var start = new ProcessStartInfo {
             FileName = Path.Combine(Environment.SystemDirectory,"curl.exe"),
-            Arguments = "-q --silent --fail --max-time 6 --max-filesize 8192 --proxy-basic --config - " +
+            Arguments = "-q --silent --show-error --fail --max-time 6 --max-filesize 8192 --proxy-basic --config - " +
                 "--proxy http://127.0.0.1:" + port + " --noproxy \"\" " +
                 "--write-out \"\\nHTTP=%{http_code}\" https://www.cloudflare.com/cdn-cgi/trace",
             UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardInput = true, RedirectStandardOutput = true
+            RedirectStandardError = true, RedirectStandardInput = true, RedirectStandardOutput = true
         };
         using (var p = Process.Start(start)) {
             // No tokens in process arguments, diagnostics or version control.
             p.StandardInput.WriteLine("proxy-user = \"gate:" + key + "\"");
             p.StandardInput.Close();
             var body = p.StandardOutput.ReadToEndAsync();
+            var errors=p.StandardError.ReadToEndAsync();
             long deadline=Now+6500;
             while(!p.WaitForExit(200)) if(!Active(ticket) || Now>=deadline) {
                 if(!p.HasExited) p.Kill(); return "probe timeout";
             }
-            if(p.ExitCode!=0) return "probe failed code "+p.ExitCode;
+            if(p.ExitCode!=0) {
+                if(errors.Result.IndexOf("80092013",StringComparison.OrdinalIgnoreCase)>=0)return "revocation unavailable";
+                if(p.ExitCode==28)return "probe timeout";
+                if(p.ExitCode==35 || p.ExitCode==60)return "TLS failure "+p.ExitCode;
+                return "probe failed code "+p.ExitCode;
+            }
             return CheckResponse(p.ExitCode, body.Result);
         }
     }
@@ -321,6 +414,7 @@ static class HomeCheck {
         var c=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(response);
         var tun=c["tun"] as Dictionary<string,object>;
         if(tun==null || !Object.Equals(tun["enable"],true)) return "TUN off";
+        if(c.ContainsKey("allow-lan") && !Object.Equals(c["allow-lan"],false))return "LAN proxy enabled";
         if(!Object.Equals(c["ipv6"],false)) return "IPv4 required";
         if(!Object.Equals(c["mode"],"rule") || !Object.Equals(tun["device"],"Mihomo") ||
            !Object.Equals(tun["auto-route"],true) || !Object.Equals(tun["strict-route"],true)) return "TUN settings";
@@ -330,11 +424,105 @@ static class HomeCheck {
         return previous!=null && current!=null && Same(previous,current) &&
             index>0 && index<current.all.Length && current.now==current.all[index];
     }
+    static bool ConflictingTun() {
+        foreach(var n in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+            if(n.OperationalStatus==System.Net.NetworkInformation.OperationalStatus.Up &&
+               (n.Name.Equals("tun0",StringComparison.OrdinalIgnoreCase) ||
+                (n.NetworkInterfaceType==System.Net.NetworkInformation.NetworkInterfaceType.Tunnel &&
+                 !n.Name.Equals("Mihomo",StringComparison.OrdinalIgnoreCase))))return true;
+        return false;
+    }
+    static string HashFile(string path) {
+        using(var sha=System.Security.Cryptography.SHA256.Create())
+        using(var f=File.Open(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
+            return BitConverter.ToString(sha.ComputeHash(f)).Replace("-","");
+    }
+    static readonly string WorkerName=Path.GetFileNameWithoutExtension(System.Reflection.Assembly.GetExecutingAssembly().Location);
+    const string PolicyKey=@"SOFTWARE\ResidentialRouteProtection";
+    static bool MonitorPresent() {
+        var path=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            @"CoworkIdleMonitor\CoworkIdleMonitor.exe");
+        foreach(var p in Process.GetProcessesByName("CoworkIdleMonitor"))using(p)
+            if(String.Equals(p.MainModule.FileName,path,StringComparison.OrdinalIgnoreCase))return true;
+        return false;
+    }
+    static string Protection() {
+        using(var root=Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine,Microsoft.Win32.RegistryView.Registry64))
+        using(var policy=root.OpenSubKey(PolicyKey)) {
+            if(policy==null) return RequireFence?"fence not armed":null;
+            if(!Object.Equals(policy.GetValue("Mode"),"Dedicated"))return "not dedicated";
+            if(!Object.Equals(policy.GetValue("Gate"),WorkerName))return "wrong guard";
+            using(var service=Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\CoworkVMService")) {
+                if(service==null || !Object.Equals(service.GetValue("Start"),3) ||
+                    !Object.Equals(service.GetValue("PackageFullName"),policy.GetValue("Package")))return "service changed";
+            }
+            using(var startup=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+              @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData\Claude_pzs8sxrjxfjjc\ClaudeStartup"))
+                if(startup==null || !Object.Equals(startup.GetValue("State"),0))return "startup changed";
+            using(var win=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+              @"Software\Microsoft\Windows\CurrentVersion\Internet Settings"))
+                if(win==null || !Object.Equals(win.GetValue("ProxyEnable",0),0) ||
+                    !String.IsNullOrEmpty(win.GetValue("AutoConfigURL") as string))return "system proxy";
+            var cfg=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                @"io.github.clash-verge-rev.clash-verge-rev\clash-verge.yaml");
+            if(!Object.Equals(policy.GetValue("Profile"),HashFile(cfg)))return "profile changed";
+            using(var run=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
+                if(run==null || !Object.Equals(run.GetValue("CoworkIdleMonitor"),policy.GetValue("MonitorRun")))return "monitor changed";
+            if(!MonitorPresent())return "monitor missing";
+            var gui=new FileInfo((string)policy.GetValue("Client"));
+            if(!gui.Exists || !Object.Equals(policy.GetValue("ClientStamp"),gui.LastWriteTimeUtc.Ticks.ToString()))return "client changed";
+            string core=(string)policy.GetValue("Core");
+            var info=new FileInfo(core);
+            if(!info.Exists || !Object.Equals(policy.GetValue("CoreStamp"),info.LastWriteTimeUtc.Ticks.ToString()))return "core changed";
+            return null;
+        }
+    }
+    public class RuleSet {public RuleEntry[] rules {get;set;}}
+    public class RuleEntry {public string type {get;set;} public string payload {get;set;} public string proxy {get;set;}}
+    static bool SafeRules(RuleEntry[] rules) {
+        if(rules==null || rules.Length<12 || rules[0].type!="Network" ||
+           !String.Equals(rules[0].payload,"udp",StringComparison.OrdinalIgnoreCase) ||
+           rules[0].proxy!="REJECT")return false;
+        var last=rules[rules.Length-1];
+        if(last.type!="Match" || last.proxy!=Business)return false;
+        var required=new HashSet<string>(new[]{"claude.exe","claude-code.exe","claude_desktop.exe","cowork-svc.exe"});
+        var caRules=new HashSet<string>();
+        foreach(var domain in new[]{"c.pki.goog","i.pki.goog","crl.pki.goog"})
+            caRules.Add("((Domain,"+domain+") && (DstPort,80) && (Network,tcp))");
+        var domains=new HashSet<string>(new[]{"claude.ai","claude.com","anthropic.com","anthropic.ai",
+            "anthropic.auth0.com","claudeusercontent.com","claudeassets.com","claudecontent.com",
+            "claudemcpcontent.com","claude.site","claudeplugins.com","clau.de","claude.design"});
+        var local=new HashSet<string>(new[]{"GeoSite/private","DomainSuffix/cn","GeoSite/cn","GeoIP/private","GeoIP/cn"});
+        bool direct=false;
+        for(int j=1;j<rules.Length-1;j++) {
+            var r=rules[j];
+            if(r==null || String.IsNullOrEmpty(r.payload))return false;
+            if(r.proxy=="DIRECT") {
+                if(required.Count+caRules.Count+domains.Count!=0 ||
+                    !local.Remove(r.type+"/"+r.payload.ToLowerInvariant()))return false;
+                direct=true;
+            } else if(r.proxy=="CertFetch") {
+                if(direct || r.type!="AND" || !caRules.Remove(r.payload))return false;
+            } else if(r.proxy==Business && !direct) {
+                if(r.type=="ProcessName")required.Remove(r.payload);
+                else if(r.type=="DomainSuffix")domains.Remove(r.payload);
+            } else return false;
+        }
+        return required.Count+caRules.Count+domains.Count+local.Count==0;
+    }
+    static string Ready() {
+        string reason=Evaluate(Request("/configs",null,1300),TunRoutes);
+        if(reason!=null)return reason;
+        if(ConflictingTun() || RouteFor("1.1.1.1")!=RouteFor("8.8.8.8"))return "TUN conflict";
+        reason=Protection();if(reason!=null)return reason;
+        var rs=new JavaScriptSerializer().Deserialize<RuleSet>(Request("/rules",null,1300));
+        return SafeRules(rs.rules)?null:"rules changed";
+    }
     static void PollMode() {
         long ticket, epoch;
         int port;
         lock(Sync) {ticket=generation;epoch=blockedEpoch;port=approved;}
-        var reason=Evaluate(Request("/configs",null,1300),TunRoutes);
+        var reason=Ready();
         var group=reason==null && port!=0 ? ReadGroup() : null;
         lock(Sync) {
             if(ticket!=generation) return;
@@ -402,7 +590,7 @@ static class HomeCheck {
                     if(!Same(g,after) || after.now!=g.all[i]) throw new InvalidDataException();
                 }
                 // Refresh the local mode at the release boundary as well as on the timer.
-                if(Evaluate(Request("/configs",null,1300),TunRoutes)!=null) {
+                if(Ready()!=null) {
                     lock(Sync) if(Active(ticket)) UpdateMode("TUN changed");
                     continue;
                 }
@@ -439,6 +627,77 @@ static class HomeCheck {
 #if SELF_TEST
     static void Assert(bool value,string keyName) {
         if(!value) throw new Exception(keyName);
+    }
+    static void TestCertSocket() {
+        UpdateMode(null);
+        var ca=new TcpListener(IPAddress.Loopback,0);
+        var hop=new TcpListener(IPAddress.Loopback,0);
+        ca.Start();hop.Start();
+        try {
+            key=new string('a',64);
+            int testPort=((IPEndPoint)hop.LocalEndpoint).Port;
+            for(int i=0;i<6;i++) {
+                lock(Sync){certPort=testPort;certTicket=generation;certUntil=Now+(i==0?-1:5000);}
+                using(var c=new TcpClient()) {
+                    c.Connect((IPEndPoint)ca.LocalEndpoint);c.ReceiveTimeout=5000;
+                    var s=c.GetStream();
+                    if(i!=0)Send(s,"CONNECT "+(i==1?"invalid.test":"c.pki.goog")+":80 HTTP/1.1\r\n\r\n");
+                    Assert(Slots.WaitOne(1000),"cert slot");
+                    ThreadPool.QueueUserWorkItem(CertificateClient,ca.AcceptTcpClient());
+                    if(i>1) {
+                        Assert(Header(s).Contains(" 200 "),"cert connect");
+                        Send(s,(i==2?"POST":"GET")+" /file."+(i==3?"html":"crl")+" HTTP/1.1\r\nHost: other.invalid\r\nCookie: test\r\n\r\n");
+                    }
+                    if(i>=4) {
+                        Assert(SpinWait.SpinUntil(()=>hop.Pending(),2500),"candidate reached");
+                        using(var local=hop.AcceptTcpClient()) {
+                            local.ReceiveTimeout=2000;
+                            var b=local.GetStream();string request=Header(b);
+                            Assert(request.StartsWith("GET http://c.pki.goog/file.crl ") &&
+                                request.Contains("Proxy-Authorization: Basic ") && !request.Contains("other.invalid")
+                                && !request.Contains("Cookie:"),"fixed CA endpoint");
+                            if(i==4)UpdateMode("network changed");
+                            Send(b,"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\n\r\n0abc");
+                        }
+                    }
+                    if(i==5)Assert(Header(s).Contains(" 200 ") && s.ReadByte()==48,"metadata received");
+                    else {
+                        try {Assert(s.ReadByte()==-1,"closed on invalid request");}
+                        catch(IOException e){Assert(e.InnerException is SocketException &&
+                            ((SocketException)e.InnerException).SocketErrorCode==SocketError.ConnectionReset,"not timeout");}
+                        Assert(!hop.Pending(),"no extra access");
+                    }
+                    if(i==4)UpdateMode(null);
+                }
+            }
+            Console.WriteLine("PASS loopback CA proxy, scoped GET, no header relay, expired and cancelled probes");
+        } finally {ca.Stop();hop.Stop();certPort=0;UpdateMode("test");}
+    }
+    static void TestPolicy() {
+        Assert(Evaluate("{\"tun\":{\"enable\":true},\"allow-lan\":true}",()=>true)=="LAN proxy enabled","LAN");
+        Assert(CertPath("c.pki.goog","/test/file.crl") && CertPath("i.pki.goog","/chain.crt"),"CA");
+        foreach(string path in new[]{"/file.crl?x","//test.crl","/../a.crl","/a%23.crl","/a.crt","/a.crl\n"})
+            Assert(!CertPath("c.pki.goog",path),"reject non-CRL");
+        Assert(!CertPath("c.pki.goog.invalid","/file.crl"),"unknown CA");
+        var rs=new List<RuleEntry>();
+        rs.Add(new RuleEntry{type="Network",payload="udp",proxy="REJECT"});
+        foreach(string name in new[]{"claude.exe","claude-code.exe","claude_desktop.exe","cowork-svc.exe"})
+            rs.Add(new RuleEntry{type="ProcessName",payload=name,proxy=Business});
+        foreach(string host in new[]{"c.pki.goog","i.pki.goog","crl.pki.goog"})
+            rs.Add(new RuleEntry{type="AND",payload="((Domain,"+host+") && (DstPort,80) && (Network,tcp))",proxy="CertFetch"});
+        foreach(var host in new[]{"claude.ai","claude.com","anthropic.com","anthropic.ai","anthropic.auth0.com",
+            "claudeusercontent.com","claudeassets.com","claudecontent.com","claudemcpcontent.com",
+            "claude.site","claudeplugins.com","clau.de","claude.design"})
+            rs.Add(new RuleEntry{type="DomainSuffix",payload=host,proxy=Business});
+        foreach(string pair in new[]{"GeoSite/private","DomainSuffix/cn","GeoSite/cn","GeoIP/private","GeoIP/cn"})
+            rs.Add(new RuleEntry{type=pair.Split('/')[0],payload=pair.Split('/')[1],proxy="DIRECT"});
+        rs.Add(new RuleEntry{type="Match",proxy=Business});
+        Assert(SafeRules(rs.ToArray()),"known rules");
+        rs[1].proxy="DIRECT";Assert(!SafeRules(rs.ToArray()),"process bypass");rs[1].proxy=Business;
+        string saved=rs[5].payload;rs[5].payload="wide";Assert(!SafeRules(rs.ToArray()),"wide certificate route");rs[5].payload=saved;
+        rs[rs.Count-2].payload="xx";Assert(!SafeRules(rs.ToArray()),"foreign bypass");rs[rs.Count-2].payload="cn";
+        rs[rs.Count-1].proxy="DIRECT";Assert(!SafeRules(rs.ToArray()),"fallback bypass");
+        Console.WriteLine("PASS certificate host/path restrictions and policy drift");
     }
     static void TestGate() {
         UpdateMode("test");
@@ -562,6 +821,8 @@ static class HomeCheck {
         Expire(null);
         Assert(approved==0,"expiry");
         Console.WriteLine("PASS scheduling, validation, close existing socket and expiry");
+        TestCertSocket();
+        TestPolicy();
         TestGate();
         return 0;
     }
@@ -583,6 +844,9 @@ static class HomeCheck {
                     Thread.Sleep(750);
                 }
             }
+            var fetch=new TcpListener(IPAddress.Loopback,Port+9);
+            fetch.ExclusiveAddressUse=true;fetch.Start();
+            new Thread(delegate() {Certificates(fetch);}) {IsBackground=true}.Start();
             Set(0,"starting");
             System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged += delegate {
                 lock(Sync) if(enabled) UpdateMode("network changed");

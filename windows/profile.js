@@ -64,5 +64,12 @@ function main(config) {
     "nameserver-policy":policy,fallback:[]};
   config.sniffer={enable:true,"force-dns-mapping":true,"parse-pure-ip":true,"override-destination":true,
     sniff:{HTTP:{ports:[80,"8080-8880"]},TLS:{ports:[443,8443]}}};
+  // Only CA metadata on port 80 goes to the local, probe-scoped fetcher.
+  nodes.push({name:"CertFetch",type:"http",server:"127.0.0.1",port:18749,udp:false});
+  const caRules=["c.pki.goog","i.pki.goog","crl.pki.goog"].map(host=>
+    "AND,((DOMAIN,"+host+"),(DST-PORT,80),(NETWORK,TCP)),CertFetch");
+  config.rules.splice(4,0,"PROCESS-NAME,cowork-svc.exe,Home",...caRules);
+  config["allow-lan"]=false;
+  for (const unsafe of ["tunnels","rule-providers","hosts","script","sub-rules"]) delete config[unsafe];
   return config;
 }

@@ -67,7 +67,7 @@ static class Assistant {
     }
     static int[] LocalPorts() {
         return IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners()
-            .Where(x=>x.Port>=18740 && x.Port<=18748).Select(x=>x.Port).Distinct().ToArray();
+            .Where(x=>x.Port>=18740 && x.Port<=18749).Select(x=>x.Port).Distinct().ToArray();
     }
     static bool Running() {
         if(!LocalPorts().Contains(18740))return false;
@@ -175,7 +175,7 @@ static class Assistant {
         Need(!Directory.Exists(Root),"已有本机配置。请先按 docs/faq.md 回退和重建，原文件未覆盖。");
         Need(File.Exists(Compiler)&&File.Exists(Curl),"缺少系统编译器或查询工具。");
         Need(Channel(),"请先打开具备兼容控制管道的 Clash。");
-        Need(LocalPorts().Length==0,"本机端口 18740 至 18748 有冲突。");
+        Need(LocalPorts().Length==0,"本机端口 18740 至 18749 有冲突。");
         var nics=Adapters();
         Need(nics.Length>0,"未找到联网网卡，请检查网络。");
         for(int i=0;i<nics.Length;i++)Console.WriteLine((i+1)+"  "+nics[i]);

@@ -2,6 +2,7 @@
 // The worker only requests SERVICE_CONTROL_STOP for one verified manual service.
 using System;
 using System.IO;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Management;
 using System.Text;
@@ -21,7 +22,7 @@ static class CoworkIdle {
     static readonly string Args="\""+Exe+"\" Watch";
     static readonly string EventId=@"Local\CoworkIdleExit-"+WindowsIdentity.GetCurrent().User.Value;
     static readonly string MutexId=@"Local\CoworkIdleLock-"+WindowsIdentity.GetCurrent().User.Value;
-    const int Grace=180;
+    const int Grace=15;
     static readonly int Self=Process.GetCurrentProcess().Id;
     static string last="";
     static void State(string value) {
@@ -174,35 +175,93 @@ static class CoworkIdle {
         } finally { CloseServiceHandle(m); }
     }
 
+    static bool Residue() {
+        foreach(var p in Process.GetProcesses()) using(p) {
+            if(p.Id==Self)continue;
+            var n=p.ProcessName.ToLowerInvariant();
+            if(n=="coworkidlemonitor" || n=="coworkidletool")continue;
+            if(IsDesktop(n) || n.StartsWith("claude") || n.StartsWith("anthropic") || n.StartsWith("cowork"))return true;
+        }
+        return Exists(CIM,@"SELECT ProcessId FROM Win32_Process WHERE (Name='node.exe' OR Name='bun.exe') AND (CommandLine LIKE '%@anthropic-ai%claude-code%' OR CommandLine LIKE '%\\claude-code\\%')");
+    }
+    // An explicit post-exit check never stops an unobserved service.
+    static int AfterExit() {
+        using(var service=new ServiceController(Service)) {
+            for(int n=0;n<=35;n++) {
+                service.Refresh();
+                if(service.Status==ServiceControllerStatus.Stopped && !Residue()) {
+                    Console.WriteLine("PASS: no recognized desktop, CLI or Cowork service remains.");
+                    return 0;
+                }
+                if(n==35 || !Running())break;
+                Thread.Sleep(1000);
+            }
+        }
+        Console.Error.WriteLine("Pending: desktop, CLI or service still present. Inspect Check before switching.");
+        return 5;
+    }
+    static void WakeOnExit(Process p,AutoResetEvent wake) {
+        p.Exited+=delegate {try{wake.Set();}catch(ObjectDisposedException){}};
+        p.EnableRaisingEvents=true;
+    }
+    static void ObserveDesktop(Dictionary<int,Process> active,AutoResetEvent wake) {
+        foreach(int pid in new List<int>(active.Keys)) {
+            try { if(!active[pid].HasExited)continue; }catch(Exception){}
+            active[pid].Dispose();active.Remove(pid);
+        }
+        foreach(string name in new[]{"claude","claude_desktop","claude-desktop"})
+            foreach(var p in Process.GetProcessesByName(name)) {
+                if(active.ContainsKey(p.Id)){p.Dispose();continue;}
+                try { WakeOnExit(p,wake);active.Add(p.Id,p); }
+                catch(Exception){p.Dispose();}
+            }
+    }
     static int Watch(bool adopt) {
         bool owner;
         using(var single=new Mutex(true,MutexId,out owner))
+        using(var wake=new AutoResetEvent(false))
         using(var quit=new EventWaitHandle(false,EventResetMode.ManualReset,EventId)) {
             if(!owner) return 3;
             var policy=new Policy();
             var clock=Stopwatch.StartNew();
             bool startup=adopt;
+            var observed=new Dictionary<int,Process>();
+            var signals=new WaitHandle[]{quit,wake};
+            int delay=8000;
             string waiting="service-off";
             do {
                 try {
                     using(var service=new ServiceController(Service)) {
                         if(service.Status==ServiceControllerStatus.Stopped) {
+                            delay=8000;
+                            if(observed.Count>0)ObserveDesktop(observed,wake);
                             policy.Forget();State(waiting);continue;
                         }
                     }
                     waiting="service-off";
                     Sample s=Read();
+                    if(s.Desktop || observed.Count>0)ObserveDesktop(observed,wake);
+                    delay=s.Idle?3000:5000;
                     if(policy.Tick(s,clock.ElapsedMilliseconds/1000,startup)) {
                         if(StopIfQuiet(policy,quit)) {
-                            policy.Forget(); State("stop-requested");
-                            waiting="stopped-after-idle";
+                            State("stop-requested");
+                            using(var svc=new ServiceController(Service)) {
+                                try {
+                                    svc.WaitForStatus(ServiceControllerStatus.Stopped,TimeSpan.FromSeconds(6));
+                                    policy.Forget();waiting=Residue()?"client-remains":"stopped-after-idle";
+                                    State(waiting);
+                                } catch(System.ServiceProcess.TimeoutException) {
+                                    policy.Reset();State("stop-unconfirmed");
+                                }
+                            }
                         } else {
                             policy.Reset();State("deferred");
                         }
                     } else State(policy.Reason);
                 } catch(Exception) {policy.Reset();State("check-unavailable");}
                 finally {startup=false;}
-            } while(!quit.WaitOne(8000));
+            } while(WaitHandle.WaitAny(signals,delay)!=0);
+            foreach(var proc in observed.Values)proc.Dispose();
             return 0;
         }
     }
@@ -214,21 +273,21 @@ static class CoworkIdle {
         for(int n=0;n<=300;n+=10) Check(!p.Tick(s,n,false));
         s.Desktop=true;s.Reason="desktop-active";Check(!p.Tick(s,310,false));
         s.Desktop=false;s.Reason="quiet";
-        for(int n=320;n<500;n+=10) Check(!p.Tick(s,n,false));
-        Check(p.Tick(s,500,false));Check(p.Confirm(s));
-        int time=500;
+        for(int n=320;n<320+Grace;n++) Check(!p.Tick(s,n,false));
+        Check(p.Tick(s,320+Grace,false));Check(p.Confirm(s));
+        int time=320+Grace;
         foreach(string reason in new[]{"desktop-active","client-or-vm","child-process","cli-active","dependent","network","unknown","unsupported"}) {
             s.Reason=reason;Check(!p.Confirm(s));Check(!p.Tick(s,++time,false));s.Reason="quiet";
             int t=++time;
-            for(;time<t+180;time+=10) Check(!p.Tick(s,time,false));
+            for(;time<t+Grace;time++) Check(!p.Tick(s,time,false));
             Check(p.Tick(s,time,false));
         }
         s.Signature="changed"; Check(!p.Confirm(s));Check(!p.Tick(s,++time,false));
         Check(!p.Tick(s,time+=300,false));
         s.Instance="b";Check(!p.Confirm(s));
         for(int t=time+200;time<t;time+=10)Check(!p.Tick(s,time,false));
-        Check(!p.Tick(s,time,true));int end=time+180;
-        while((time+=10)<end) Check(!p.Tick(s,time,false));
+        Check(!p.Tick(s,time,true));int end=time+Grace;
+        while(++time<end) Check(!p.Tick(s,time,false));
         Check(p.Tick(s,time,false)); p.Forget();Check(!p.Confirm(s));
         Check(IsDesktop("claude") && OtherWork("claude-code") && OtherWork("vmmem") && OtherWork("vmwp"));
         Console.WriteLine("PASS: idle grace, reopen, VM, child, CLI, network, I/O, unknown, clock gap, new instance, adoption");
@@ -298,6 +357,7 @@ static class CoworkIdle {
             Console.OutputEncoding=new UTF8Encoding(false);
             switch(a[0].ToLowerInvariant()){
                 case "test":Tests();break;
+                case "afterexit":return AfterExit();
                 case "check":
                     Console.WriteLine("支持当前安装和手动启动触发器  "+Trusted());
                     Console.WriteLine("监测程序正在运行  "+Running());
