@@ -178,11 +178,15 @@ static class HomeCheck {
     static void Mirror(string name) {
         Request("/proxies/"+GroupName,Json.Serialize(new {name=name}),1300);
     }
-    static int Measure(string name) {
+    // Reserve time for the next exit check. Never start a second probe timer.
+    static int SampleBudget(long remaining) {
+        return remaining<3000 ? 0 : (int)Math.Min(4000L,remaining-600);
+    }
+    static int Measure(string name,int budget) {
         try {
             string target="/proxies/"+Uri.EscapeDataString(name)+
-                "/delay?timeout=6000&url=https%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204&expected=204";
-            var data=Json.Deserialize<Dictionary<string,int>>(Request(target,null,7000));
+                "/delay?timeout="+budget+"&url=https%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204&expected=204";
+            var data=Json.Deserialize<Dictionary<string,int>>(Request(target,null,budget+250));
             return data["delay"]>0 ? data["delay"] : 0;
         } catch(Exception) { return 0; }
     }
@@ -207,12 +211,12 @@ static class HomeCheck {
             failures=0;
             retry[Current]=0;
         }
-        public void Failed(long now,bool mismatch) {
+        public void Failed(long now,bool mismatch,bool denied=false) {
             int bad=Next;
             delays[bad]=wins[bad]=0;
-            if(!mismatch && ++failures<2 && (Current==0 || Current==bad)) return;
+            if(!denied && !mismatch && ++failures<2 && (Current==0 || Current==bad)) return;
             failures=0;
-            retry[bad]=now+(mismatch ? 120000 : 45000);
+            retry[bad]=now+(denied ? DeniedMs : mismatch ? 120000 : 45000);
             int best=0;
             for(int j=1;j<=Count;j++) {
                 int i=(bad+j-1)%Count+1;
@@ -366,12 +370,25 @@ static class HomeCheck {
         try {return Probe(port,ticket);}
         finally {lock(Sync) certPort=0;}
     }
+    const int DeniedMs=15*60*1000;
+    const string Denied="proxy CONNECT 403";
+    // Never copy curl error text, addresses, URLs or trace contents into logs.
+    // A local CONNECT success is not proof of upstream CONNECT success.
+    static string ProbeFailure(int code,string errors) {
+        var m=Regex.Match(errors,@"(?:^|\n)PHASE=(\d{3}),(\d{3}),(\d{1,3}\.\d{1,6}),(\d{1,3}\.\d{1,6}),(\d{1,3}\.\d{1,6})\r?\n?\z");
+        if(m.Success && m.Groups[1].Value=="403")return Denied;
+        if(errors.IndexOf("80092013",StringComparison.OrdinalIgnoreCase)>=0)return "revocation unavailable";
+        string problem=code==28?"probe timeout":code==35 || code==60?"TLS failure "+code:"probe failed code "+code;
+        if(!m.Success)return problem;
+        return problem+" connect="+m.Groups[1].Value+" target="+m.Groups[2].Value+
+            " local_s="+m.Groups[3].Value+" tls_s="+m.Groups[4].Value+" first_s="+m.Groups[5].Value;
+    }
     static string Probe(int port,long ticket) {
         var start = new ProcessStartInfo {
             FileName = Path.Combine(Environment.SystemDirectory,"curl.exe"),
             Arguments = "-q --silent --show-error --fail --max-time 6 --max-filesize 8192 --proxy-basic --config - " +
                 "--proxy http://127.0.0.1:" + port + " --noproxy \"\" " +
-                "--write-out \"\\nHTTP=%{http_code}\" https://www.cloudflare.com/cdn-cgi/trace",
+                "--write-out \"\\nHTTP=%{http_code}%{stderr}\\nPHASE=%{http_connect},%{http_code},%{time_connect},%{time_appconnect},%{time_starttransfer}\" https://www.cloudflare.com/cdn-cgi/trace",
             UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardError = true, RedirectStandardInput = true, RedirectStandardOutput = true
         };
@@ -385,12 +402,7 @@ static class HomeCheck {
             while(!p.WaitForExit(200)) if(!Active(ticket) || Now>=deadline) {
                 if(!p.HasExited) p.Kill(); return "probe timeout";
             }
-            if(p.ExitCode!=0) {
-                if(errors.Result.IndexOf("80092013",StringComparison.OrdinalIgnoreCase)>=0)return "revocation unavailable";
-                if(p.ExitCode==28)return "probe timeout";
-                if(p.ExitCode==35 || p.ExitCode==60)return "TLS failure "+p.ExitCode;
-                return "probe failed code "+p.ExitCode;
-            }
+            if(p.ExitCode!=0)return ProbeFailure(p.ExitCode,errors.Result);
             return CheckResponse(p.ExitCode, body.Result);
         }
     }
@@ -648,7 +660,7 @@ static class HomeCheck {
                 if(failure!=null) {
                     lock(Sync) { if(!Active(ticket)) continue; Set(0,failure,started); }
                     try { if(Active(ticket)) Mirror("REJECT"); } catch(Exception) {}
-                    plan.Failed(Now,failure=="exit mismatch");
+                    plan.Failed(Now,failure=="exit mismatch",failure==Denied);
                     Delay(4000,ticket);
                     continue;
                 }
@@ -674,11 +686,12 @@ static class HomeCheck {
                 // Keep relay samples serialized. Skip them when a slow verification
                 // has already consumed the time needed for the next renewal.
                 long due=started+RefreshMs;
-                if(Now>=nextSample && due-Now>=3000 && Active(ticket)) {
+                int budget=SampleBudget(due-Now);
+                if(Now>=nextSample && budget>0 && Active(ticket)) {
                     int candidate=plan.Sample(Now);
                     if(candidate>0) {
                         nextSample=Now+15000;
-                        int ms=Measure(g.all[candidate]);
+                        int ms=Measure(g.all[candidate],budget);
                         if(Active(ticket)) plan.Record(candidate,ms,Now);
                     }
                 }
@@ -861,6 +874,25 @@ static class HomeCheck {
         Assert(!enabled && approved==0,"mode expired");
         Assert(RouteFor("1.1.1.1")>0,"local IPv4 route lookup");
         Console.WriteLine("PASS TUN off, route mismatch, re-enable, expiry");
+        Assert(SampleBudget(2999)==0 && SampleBudget(3000)==2400 && SampleBudget(5000)==4000,"renewal budget");
+        string forbidden="private input\nPHASE=403,000,0.001000,0.000000,0.000000";
+        Assert(ProbeFailure(56,forbidden)==Denied,"visible proxy denial");
+        string origin=ProbeFailure(22,forbidden.Replace("403,000","200,403"));
+        Assert(origin!=Denied && origin.Contains("target=403") && !origin.Contains("private"),"origin denial and redaction");
+        string timeout=ProbeFailure(35,forbidden.Replace("403,000","200,000"));
+        Assert(timeout.StartsWith("TLS failure 35 connect=200") && timeout.Contains("tls_s=0.000000"),"phase");
+        Assert(ProbeFailure(35,"0x80092013")=="revocation unavailable" && ProbeFailure(56,"HTTP 403")!=Denied,"no guessing");
+        var held=new Planner(2,1);
+        held.Verified(0);
+        held.Failed(200,false,true);
+        Assert(held.Next==2 && held.Sample(250)==2,"403 skipped immediately");
+        held.Failed(300,false,true);
+        Assert(held.Wait(300)==DeniedMs-100 && held.Sample(301)==0,"all denied");
+        Assert(held.Sample(200+DeniedMs)==1 && held.Wait(200+DeniedMs)==0,"cooldown over");
+        var blocked=new Planner(1,1);
+        blocked.Failed(900,false,true);
+        Assert(blocked.Wait(901)==DeniedMs-1 && blocked.Sample(902)==0,"single denied path");
+        Console.WriteLine("PASS CONNECT-only cooldown, renewal budget and redacted TLS timing");
         var p=new Planner(3,1);
         p.Verified(0);
         Assert(p.Sample(0)==1 && p.Sample(1)==2 && p.Sample(2)==3 && p.Sample(3)==1,"rotation");

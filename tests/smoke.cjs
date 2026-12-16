@@ -27,6 +27,9 @@ for(let mask=0;mask<256;mask++){
   assert.equal(cfg.mode,'rule');
   assert.equal(cfg.ipv6,false);
   assert.equal(cfg.dns.ipv6,false);
+  assert.equal(cfg.dns['default-nameserver'].length,2);
+  assert.deepEqual(cfg.dns['proxy-server-nameserver'],[cfg.dns['default-nameserver'][0]]);
+  assert.deepEqual(cfg.dns['nameserver-policy']['+.cn'],cfg.dns['default-nameserver']);
   assert.deepEqual(global.proxies,['Home']);
   assert.equal(cfg['proxy-providers'],undefined);
   assert.equal(cfg.rules[0],'NETWORK,UDP,REJECT');
@@ -64,6 +67,19 @@ for(const cfg of [render(labels.map(node),null),render(labels.map(node),{...sett
   assert.deepEqual(cfg['proxy-groups'][0].proxies,['REJECT']);
   assert.equal(cfg.listeners.length,0);
 }
+const strictNodes=labels.map((name,i)=>({...node(name),type:'trojan',sni:`strict-${i}.invalid`,'skip-cert-verify':true}));
+const strict=render(strictNodes.slice().reverse(),{...settings,suspendedRelays:[labels[1],labels[4]]});
+assert.equal(strict.listeners.length,6);
+for(const p of strict.proxies.filter(x=>x.type==='trojan')){
+  assert.equal(p['skip-cert-verify'],false);
+}
+assert.deepEqual(strict.proxies.filter(x=>x.type==='trojan').map(p=>p.sni),
+  [0,2,3,5,6,7].map(i=>`strict-${i}.invalid`));
+for(const held of [labels,'bad value',[null]]){
+  const cfg=render(strictNodes,{...settings,suspendedRelays:held});
+  assert.deepEqual(cfg['proxy-groups'][0].proxies,['REJECT']);
+  assert.equal(cfg.listeners.length,0);
+}
 const ios=read('examples/iphone.conf').split(/\r?\n/).filter(l=>l&&!l.startsWith('#'));
 assert.equal(ios.at(-1),'FINAL,HOME');
 assert(ios.includes('udp-policy-not-supported-behaviour = REJECT'));
@@ -71,4 +87,4 @@ assert(ios.indexOf('DOMAIN-SUFFIX,claude.ai,HOME')>0);
 assert(ios.indexOf('DOMAIN-SUFFIX,claude.ai,HOME')<ios.indexOf('GEOIP,CN,DIRECT'));
 assert(!ios.some(l=>l.startsWith('FINAL,DIRECT')));
 if(process.argv[2]==='--fixture') process.stdout.write(JSON.stringify(render(labels.map(node))));
-else console.log('PASS: 256 relay subsets, 6 deny cases, iPhone text checks. No network requests.');
+else console.log('PASS: 256 relay subsets, strict Trojan, held relays, deny cases, iPhone text checks. No network requests.');

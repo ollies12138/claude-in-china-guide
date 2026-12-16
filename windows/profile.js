@@ -3,22 +3,28 @@ function main(config) {
   const settings = /* LOCAL */ null;
   const input = Array.isArray(config.proxies) ? config.proxies : [];
   const nodes = [], paths = [], listeners = [];
+  // Use exact local labels. Omit this optional list when no relays are on hold.
+  const suspended = settings && settings.suspendedRelays;
   const ready = settings && settings.host && settings.port &&
     /^[a-f0-9]{64}$/.test(settings.key) && settings.nic &&
+    (suspended === undefined || (Array.isArray(suspended) && suspended.every(x => typeof x === "string"))) &&
     Array.isArray(settings.relays) && settings.relays.length <= 8;
   if (ready) {
     config["interface-name"] = settings.nic;
     for (const label of settings.relays) {
+      if (suspended && suspended.includes(label)) continue;
       const matches = input.filter(p => p && p.name === label);
       if (matches.length !== 1) continue;
       const source = matches[0];
       if (!source.server || !source.port || !["trojan","ss","vmess","vless","http","socks5"].includes(source.type)
-          || source["skip-cert-verify"] || source["dialer-proxy"] || source.detour
+          || (source["skip-cert-verify"] && source.type !== "trojan") || source["dialer-proxy"] || source.detour
           || source["interface-name"] || source["routing-mark"]) continue;
       const i = paths.length;
       const hop = "Hop-" + (i+1);
       const route = "Path-" + (i+1);
-      nodes.push(Object.assign({}, source, {name:hop, udp:false}));
+      const relay = Object.assign({}, source, {name:hop, udp:false});
+      if (relay.type === "trojan") relay["skip-cert-verify"] = false;
+      nodes.push(relay);
       const out = {name:route, type:"http", server:settings.host, port:settings.port,
         tls:settings.tls, "skip-cert-verify":false, udp:false, "dialer-proxy":hop};
       if (settings.user) { out.username=settings.user; out.password=settings.password; }
@@ -59,8 +65,9 @@ function main(config) {
   const remote=["https://1.1.1.1/dns-query#Home","https://1.0.0.1/dns-query#Home"];
   const policy={"+.cn":local,"geosite:cn":local,"geosite:private":local};
   for (const d of protectedDomains) policy["+."+d]=remote;
+  // Use one tested bootstrap resolver for relay hosts, separate from overseas DoH.
   config.dns={enable:true,ipv6:false,"enhanced-mode":"fake-ip","fake-ip-range":"198.18.0.1/16",
-    "default-nameserver":local,"proxy-server-nameserver":local,nameserver:remote,
+    "default-nameserver":local,"proxy-server-nameserver":[local[0]],nameserver:remote,
     "nameserver-policy":policy,fallback:[]};
   config.sniffer={enable:true,"force-dns-mapping":true,"parse-pure-ip":true,"override-destination":true,
     sniff:{HTTP:{ports:[80,"8080-8880"]},TLS:{ports:[443,8443]}}};
