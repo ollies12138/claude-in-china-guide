@@ -265,8 +265,8 @@ static class HomeCheck {
 #else
     const bool RequireFence=false;
 #endif
-    // Only a single in-flight probe lends its authenticated candidate to the
-    // local certificate fetcher. Never relay arbitrary CONNECTs or client headers.
+    // The verified route can serve CA metadata between checks. Before the
+    // first approval, only the current probe may lend its candidate.
     static readonly Semaphore Slots=new Semaphore(4,4);
     static int certPort;
     static long certTicket,certUntil;
@@ -292,28 +292,44 @@ static class HomeCheck {
     static void Send(NetworkStream s,string text) {
         byte[] a=Encoding.ASCII.GetBytes(text);s.Write(a,0,a.Length);
     }
-    static bool CertLive(int port,long ticket) {
-        lock(Sync) return port>0 && certPort==port && certTicket==ticket && Now<certUntil && Active(ticket);
+    struct CertificateRoute {
+        public int Port;
+        public long Ticket,Epoch,ProbeDeadline;
+        public bool Verified;
+        public bool LiveNow() {
+            lock(Sync) {
+                if(Port==0 || !Active(Ticket) || Epoch!=blockedEpoch)return false;
+                if(Verified)return approved==Port && Live(Epoch);
+                return certPort==Port && certTicket==Ticket && certUntil==ProbeDeadline && Now<ProbeDeadline;
+            }
+        }
+    }
+    static CertificateRoute CertificatePath() {
+        lock(Sync) {
+            if(Live(blockedEpoch) && Now<admitUntil)
+                return new CertificateRoute{Port=approved,Ticket=generation,Epoch=blockedEpoch,Verified=true};
+            return new CertificateRoute{Port=certPort,Ticket=certTicket,Epoch=blockedEpoch,ProbeDeadline=certUntil};
+        }
     }
     static void CertificateClient(object value) {
         using(var client=(TcpClient)value) try {
             client.ReceiveTimeout=2200;client.SendTimeout=1500;
-            int port;long ticket;
-            lock(Sync) { port=certPort;ticket=certTicket; }
-            if(!CertLive(port,ticket)) return;
+            var route=CertificatePath();
+            int port=route.Port;
+            if(!route.LiveNow()) return;
             var s=client.GetStream();
             var connect=Regex.Match(Header(s),@"\ACONNECT ([a-z.]+):80 HTTP/1\.[01]\r\n");
             string host=connect.Groups[1].Value;
             if(!CertHost(host))return;
             Send(s,"HTTP/1.1 200 Connection established\r\n\r\n");
             var path=Regex.Match(Header(s),@"\AGET (/[^ ]+) HTTP/1\.[01]\r\n").Groups[1].Value;
-            if(!CertPath(host,path) || !CertLive(port,ticket))return;
+            if(!CertPath(host,path) || !route.LiveNow())return;
             // Build a fresh request to the pinned CA host. Never use the system
             // proxy, cookies, redirects, or the original connection's authority.
             var req=(HttpWebRequest)WebRequest.Create("http://"+host+path);
             req.Proxy=new WebProxy("http://127.0.0.1:"+port,false) {
                 Credentials=new NetworkCredential(ProbeUser,key)};
-            req.AllowAutoRedirect=false;req.KeepAlive=false;req.Timeout=3500;req.ReadWriteTimeout=2500;
+            req.AllowAutoRedirect=false;req.KeepAlive=false;req.Timeout=5500;req.ReadWriteTimeout=3500;
             req.Headers["Proxy-Authorization"]="Basic "+Convert.ToBase64String(
                 Encoding.ASCII.GetBytes(ProbeUser+":"+key));
             using(var res=(HttpWebResponse)req.GetResponse())
@@ -322,10 +338,10 @@ static class HomeCheck {
                 if(res.StatusCode!=HttpStatusCode.OK || res.ContentLength>1048576) return;
                 byte[] buf=new byte[8192];int n;
                 while((n=input.Read(buf,0,buf.Length))>0) {
-                    if(file.Length+n>1048576 || !CertLive(port,ticket))return;
+                    if(file.Length+n>1048576 || !route.LiveNow())return;
                     file.Write(buf,0,n);
                 }
-                if(file.Length<4 || file.GetBuffer()[0]!=0x30 || !CertLive(port,ticket))return;
+                if(file.Length<4 || file.GetBuffer()[0]!=0x30 || !route.LiveNow())return;
                 // DER framing is only a size/format screen. Schannel still checks
                 // signatures, trust, expiry, revocation and the HTTPS hostname.
                 Send(s,"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: "+
@@ -691,8 +707,10 @@ static class HomeCheck {
         try {
             key=new string('a',64);
             int testPort=((IPEndPoint)hop.LocalEndpoint).Port;
-            for(int i=0;i<6;i++) {
-                lock(Sync){certPort=testPort;certTicket=generation;certUntil=Now+(i==0?-1:5000);}
+            for(int i=0;i<10;i++) {
+                UpdateMode(null);
+                if(i>=6)Set(testPort,"verified");
+                lock(Sync){certPort=(i==6 || i==8)?0:testPort;certTicket=generation;certUntil=Now+(i==0?-1:5000);}
                 using(var c=new TcpClient()) {
                     c.Connect((IPEndPoint)ca.LocalEndpoint);c.ReceiveTimeout=5000;
                     var s=c.GetStream();
@@ -712,10 +730,13 @@ static class HomeCheck {
                                 request.Contains("Proxy-Authorization: Basic ") && !request.Contains("other.invalid")
                                 && !request.Contains("Cookie:"),"fixed CA endpoint");
                             if(i==4)UpdateMode("network changed");
+                            if(i==7)lock(Sync)certPort=0; // probe completed during approved transfer
+                            if(i==8)Set(0,"lost approval");
+                            if(i==9){Set(0,"revoked");Set(testPort,"reauthorized");}
                             Send(b,"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\n\r\n0abc");
                         }
                     }
-                    if(i==5)Assert(Header(s).Contains(" 200 ") && s.ReadByte()==48,"metadata received");
+                    if(i==5 || i==6 || i==7)Assert(Header(s).Contains(" 200 ") && s.ReadByte()==48,"metadata received");
                     else {
                         try {Assert(s.ReadByte()==-1,"closed on invalid request");}
                         catch(IOException e){Assert(e.InnerException is SocketException &&
@@ -725,6 +746,13 @@ static class HomeCheck {
                     if(i==4)UpdateMode(null);
                 }
             }
+            lock(Sync){certPort=0;admitUntil=Now-1;}
+            Assert(!CertificatePath().LiveNow(),"no stale CA admission");
+            Set(testPort,"verified");
+            var captured=CertificatePath();
+            Set(testPort+1,"changed");
+            Assert(!captured.LiveNow(),"do not move CA requests across ports");
+            Console.WriteLine("PASS verified CA between probes, in-flight renewal, fail closed on route change");
             Console.WriteLine("PASS loopback CA proxy, scoped GET, no header relay, expired and cancelled probes");
         } finally {ca.Stop();hop.Stop();certPort=0;UpdateMode("test");}
     }
