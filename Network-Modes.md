@@ -17,11 +17,23 @@
 
 ### 可选的 TUN 开启触发方式
 
-自行确保一次只开一套 TUN。检查程序只核对专用 TUN 和两条实际选路，其他客户端由本人管理。提前保存工作并退出敏感应用。**先开 TUN 再授权会留下整机保护空档**，审批前只有原有入口和桌面限制生效。需要覆盖切换过程时，仍按下方 Arm 流程操作。
+自行确保一次只运行一套 TUN，提前保存工作并退出敏感应用。检查程序先观察到专用 TUN 关闭，再在打开后核对路由和规则。**按需上锁存在切换空档**，整机锁生效前只有原有入口和桌面限制。需要覆盖切换过程时请用下方 Arm 流程。
 
-默认编译不会请求提权。仅限本机管理员审查后编译启用 `LOCAL_ACTIVATION`，同时提供独立的本机 `LocalActivation` 类，固定可信 PowerShell 和本机入口的绝对路径 `Shell`、`Menu` 以及大写 SHA256 摘要 `ShellHash`、`MenuHash`。入口接收 `-Activate`，复核所用工具和实际端口后顺序执行 `Protection.ps1 -Mode Activate` 和 `-Mode Check`，两步均要带 `-ProxyPorts`。不要提交本机参数。更新任一文件后重新核对摘要并构建。
+默认编译不请求提权。以下两种构建方式供本机管理员选用。
 
-观察到关再开、路由与规则就绪且未设置策略或处于 Daily 时，才请求一次 Windows 管理员确认。取消、摘要变化、检查失败时保持阻断。Activate 要求客户端与内核同装于系统程序目录，且受保护应用已退出。锁生效并核验固定出口后才放行。已处于 Armed 时按原流程 Seal。掉线不会自动解除锁，回日常仍须显式 Daily。
+- `TASK_ACTIVATION` 使用[按需任务](RouteTask.ps1)。在源代码目录运行 `./RouteTask.ps1 -Mode Test` 做离线检查。先核对实际受限端口，编译并备份检查程序。用系统安装的签名版 PowerShell 7，以同一用户的管理员身份运行下列命令。任务仅在当前用户登录期间按需执行固定操作，无开机触发器，不保存密码，不自动解锁。不要提交本机参数。
+- `LOCAL_ACTIVATION` 每次由用户确认管理员权限。需要本机 `LocalActivation` 类固定 PowerShell 与入口的绝对路径 `Shell`、`Menu` 和大写 SHA256 摘要 `ShellHash`、`MenuHash`。入口用 `-Activate` 接收请求，按顺序执行带实际端口的 Activate 和 Check。
+
+```powershell
+$worker = Read-Host '本机已审核的 TASK_ACTIVATION 检查程序完整路径'
+$ports = Read-Host '其他本地代理的实际受限端口，用逗号分开'
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+.\RouteTask.ps1 -Mode Install -Ports $ports -WorkerHash (Get-FileHash -LiteralPath $worker).Hash -OperatorSid $sid
+```
+
+部署匹配的检查程序后，关闭专用 TUN，在普通用户窗口运行 `schtasks /Run /TN \ResidentialRoute-Activate`。任务完成后用 `Get-ScheduledTaskInfo -TaskName ResidentialRoute-Activate` 核对最近运行时间和结果。暂停时结果为 0 仅表示本机预检通过。开启时还需等待新的 OPEN 并复核出口。服务内核须与安装的文件摘要一致，控制管道须属于已核验进程。进程重启、任务失败或配置变更时先排查，再重新绑定。掉线不会自动解锁，回日常仍需显式 Daily。
+
+任务使用受保护目录内的独立副本，升级程序或 PowerShell 路径后需复核并更新安装。管理员运行 `./RouteTask.ps1 -Mode Remove` 只删除计划任务，保留安装目录、系统锁及已有策略。重装前先核对并备份移走原安装目录。
 
 ### 只读和离线测试
 

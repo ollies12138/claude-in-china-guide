@@ -2,7 +2,7 @@
 # Run from the local console. No client starts, adapter changes or proxy edits.
 [CmdletBinding()]
 param(
-    [ValidateSet('Audit','Test','Activate','Arm','Seal','Check','Daily','Rollback','StartupOff')]
+    [ValidateSet('Audit','Test','Preflight','Activate','Arm','Seal','Check','Daily','Rollback','StartupOff')]
     [string]$Mode='Audit',
     [int[]]$ProxyPorts=@()
 )
@@ -24,6 +24,12 @@ function Get-Transition([string]$Action,[bool]$Routed,[bool]$Tun,[bool]$Busy,[st
     return 'Denied'
 }
 function Invoke-FenceBinary([string]$Action,[string]$Path) {
+    if($installedTask){
+        if($Action -notin 'Arm','Inspect'){throw 'Unsupported task operation.'}
+        & "$PSScriptRoot\TunFence.exe" $Action $Path
+        Assert-Protection ($LASTEXITCODE -eq 0) 'Machine fence failed.'
+        return
+    }
     $binary=Join-Path ([IO.Path]::GetTempPath()) ('RouteLock-'+[guid]::NewGuid().ToString('N')+'.exe')
     if(Test-Path -LiteralPath $binary){throw 'Temporary path occupied.'}
     try {
@@ -33,7 +39,17 @@ function Invoke-FenceBinary([string]$Action,[string]$Path) {
         Assert-Protection ($LASTEXITCODE -eq 0) 'Fence action failed. Inspect the lock before proceeding.'
     } finally {if(Test-Path -LiteralPath $binary -PathType Leaf){Remove-Item -LiteralPath $binary -Force}}
 }
+$installedTask=$PSScriptRoot -eq ([Environment]::GetFolderPath('ProgramFiles')+'\ResidentialRouteActivation')
+function Test-TaskMode([string]$Action){return $Action -in 'Audit','Preflight','Activate','Check'}
+if($installedTask -and !(Test-TaskMode $Mode)){throw 'Unsupported task mode.'}
 if($Mode -eq 'Test'){
+    foreach($step in 'Audit','Preflight','Activate','Check'){
+        Assert-Protection (Test-TaskMode $step) 'Required task operation missing'
+    }
+    foreach($step in 'Daily','Rollback','StartupOff','Seal','Arm','Unknown'){
+        Assert-Protection (!(Test-TaskMode $step)) 'Unexpected task operation'
+    }
+    Write-Output 'PASS installed task operation restrictions'
     $cases=0
     foreach($action in 'Arm','Seal','Activate','Daily','Crash','Wake'){
         foreach($previous in '','Daily','Armed','Dedicated','Unknown'){
@@ -127,14 +143,25 @@ Assert-Protection ($watch -and $noProxy) 'Check monitor, system proxy and PAC.'
 Assert-Protection ($ProxyPorts.Count -gt 0 -and $ProxyPorts -notcontains $first) 'Specify actual competing loopback proxy ports.'
 $cores=@(Get-Process verge-mihomo)
 Assert-Protection ($cores.Count -eq 1 -and $cores[0].Path) 'Expected one readable core.'
-$core=$cores[0].Path
+$core=$cores[0].Path -replace '^\\\\\?\\',''
 $gui=@(Get-Process clash-verge)
 Assert-Protection ($gui.Count -eq 1 -and $gui[0].Path) "Expected one readable desktop client."
 $client=$gui[0].Path
-if($Mode -eq 'Activate'){
-    $install=Split-Path -Parent $client
+$install=Split-Path -Parent $client
+$coreReference=Join-Path $install 'verge-mihomo.exe'
+if($Mode -in 'Activate','Preflight' -or $core -ne $coreReference){
     Assert-Protection ($install.StartsWith(($env:ProgramFiles+'\'),[StringComparison]::OrdinalIgnoreCase) -and
-        $core -eq (Join-Path $install 'verge-mihomo.exe')) 'Automatic activation requires a system installation with a paired core.'
+        (Test-Path -LiteralPath $coreReference -PathType Leaf)) 'Automatic activation requires a system installation with a paired core.'
+}
+if($core -ne $coreReference){
+    # The service may keep an administrator-only copy of the packaged core.
+    $svc=Get-CimInstance Win32_Service -Filter "Name='clash_verge_service'"
+    $proc=Get-CimInstance Win32_Process -Filter "Name='verge-mihomo.exe'"
+    $serviceRoot=[Environment]::GetFolderPath('CommonApplicationData')+'\clash-verge-service\'
+    Assert-Protection ($core.StartsWith($serviceRoot,[StringComparison]::OrdinalIgnoreCase) -and
+        [IO.Path]::GetFileName($core) -eq 'verge-mihomo.exe' -and $svc.State -eq 'Running' -and
+        $svc.ProcessId -eq $proc.ParentProcessId -and $proc.ProcessId -eq $cores[0].Id) 'Unexpected service core identity.'
+    Assert-Protection ((Get-FileHash -LiteralPath $core).Hash -eq (Get-FileHash -LiteralPath $coreReference).Hash) 'Service core differs from packaged binary.'
 }
 $cfg=Join-Path $env:APPDATA 'io.github.clash-verge-rev.clash-verge-rev\clash-verge.yaml'
 $hash=(Get-FileHash -LiteralPath $cfg -Algorithm SHA256).Hash
@@ -149,7 +176,13 @@ foreach($port in $first,($first+9)){
     Assert-Protection ($socket.OwningProcess -eq $workers[0].Id) 'Guard port mismatch.'
 }
 & "$PSScriptRoot\IPv4-Only.ps1" -Mode Check
-& "$PSScriptRoot\Manage-TunFence.ps1" -Mode Check -ProxyPorts $ProxyPorts
+if($installedTask){
+    & "$PSScriptRoot\TunFence.exe" Check @ProxyPorts
+    Assert-Protection ($LASTEXITCODE -eq 0) 'Desktop fence check failed.'
+}else{
+    & "$PSScriptRoot\Manage-TunFence.ps1" -Mode Check -ProxyPorts $ProxyPorts
+}
+if($Mode -eq 'Preflight'){return}
 $scene=Get-Scene
 if($Mode -ne 'Check'){
     $next=Get-Transition $Mode $scene.Routed $scene.Tun $scene.Busy $scene.Previous
@@ -160,7 +193,8 @@ if($Mode -ne 'Check'){
 Invoke-FenceBinary Inspect $core
 if($Mode -eq 'Arm'){Write-Output 'Persistent lock active. Enable the dedicated TUN manually, then Seal.';return}
 Assert-Protection ($hash -eq (Get-FileHash -LiteralPath $cfg -Algorithm SHA256).Hash) 'Profile changed while checking.'
-$baseline=@{Client=$client;ClientStamp=(Get-Item -LiteralPath $client).LastWriteTimeUtc.Ticks.ToString();Profile=$hash;MonitorRun=$monRun;Package=$pkg[0].PackageFullName;Gate=$gate;Core=$core;CoreStamp=(Get-Item -LiteralPath $core).LastWriteTimeUtc.Ticks.ToString()}
+Assert-Protection ((Get-Process -Name verge-mihomo).Id -eq $cores[0].Id) 'Controller changed during activation.'
+$baseline=@{CoreReference=$coreReference;ReferenceStamp=(Get-Item -LiteralPath $coreReference).LastWriteTimeUtc.Ticks.ToString();ControllerPid=$cores[0].Id.ToString();Client=$client;ClientStamp=(Get-Item -LiteralPath $client).LastWriteTimeUtc.Ticks.ToString();Profile=$hash;MonitorRun=$monRun;Package=$pkg[0].PackageFullName;Gate=$gate;Core=$core;CoreStamp=(Get-Item -LiteralPath $core).LastWriteTimeUtc.Ticks.ToString()}
 if($Mode -in 'Seal','Activate'){
     $again=Get-Scene
     Assert-Protection (!$again.Busy -and $again.Routed -and $again.Tun -and $again.Previous -eq 'Armed') 'Mode changed while checking.'

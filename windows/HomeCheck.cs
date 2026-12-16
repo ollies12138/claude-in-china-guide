@@ -130,12 +130,19 @@ static class HomeCheck {
         public string[] all {get;set;}
     }
     static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+    [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool GetNamedPipeServerProcessId(Microsoft.Win32.SafeHandles.SafePipeHandle pipe,out uint pid);
     static string Request(string target,string body,int timeout) {
+        uint ignored;
+        return Request(target,body,timeout,out ignored);
+    }
+    static string Request(string target,string body,int timeout,out uint server) {
         string[] pipes = Directory.GetFiles(@"\\.\pipe\", "verge-mihomo-production-*");
         if (pipes.Length != 1) throw new IOException();
         string pipe = pipes[0].Substring(pipes[0].LastIndexOf('\\')+1);
         using (var s = new NamedPipeClientStream(".",pipe,PipeDirection.InOut,PipeOptions.Asynchronous)) {
             s.Connect(700);
+            if(!GetNamedPipeServerProcessId(s.SafePipeHandle,out server) || server==0)throw new IOException();
             string method = body == null ? "GET" : "PUT";
             string headers = body == null ? "" : "Content-Type: application/json\r\nContent-Length: "+
                 Encoding.UTF8.GetByteCount(body)+"\r\n";
@@ -253,7 +260,7 @@ static class HomeCheck {
     }
 
     const string Business="Home", ProbeUser="gate";
-#if LOCAL_ACTIVATION
+#if TASK_ACTIVATION || LOCAL_ACTIVATION
     const bool RequireFence=true;
 #else
     const bool RequireFence=false;
@@ -443,7 +450,7 @@ static class HomeCheck {
             if(String.Equals(p.MainModule.FileName,path,StringComparison.OrdinalIgnoreCase))return true;
         return false;
     }
-    static string Protection() {
+    static string Protection(uint server) {
         using(var root=Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine,Microsoft.Win32.RegistryView.Registry64))
         using(var policy=root.OpenSubKey(PolicyKey)) {
             if(policy==null) return RequireFence?"fence not armed":null;
@@ -469,9 +476,10 @@ static class HomeCheck {
             if(!MonitorPresent())return "monitor missing";
             var gui=new FileInfo((string)policy.GetValue("Client"));
             if(!gui.Exists || !Object.Equals(policy.GetValue("ClientStamp"),gui.LastWriteTimeUtc.Ticks.ToString()))return "client changed";
-            string core=(string)policy.GetValue("Core");
+            if(!Object.Equals(policy.GetValue("ControllerPid"),server.ToString()))return "controller restarted";
+            string core=(string)policy.GetValue("CoreReference");
             var info=new FileInfo(core);
-            if(!info.Exists || !Object.Equals(policy.GetValue("CoreStamp"),info.LastWriteTimeUtc.Ticks.ToString()))return "core changed";
+            if(!info.Exists || !Object.Equals(policy.GetValue("ReferenceStamp"),info.LastWriteTimeUtc.Ticks.ToString()))return "core changed";
             return null;
         }
     }
@@ -509,14 +517,15 @@ static class HomeCheck {
         return required.Count+caRules.Count+domains.Count+local.Count==0;
     }
     static string Ready() {
-        string reason=Evaluate(Request("/configs",null,1300),TunRoutes);
+        uint controller,ruleServer;
+        string reason=Evaluate(Request("/configs",null,1300,out controller),TunRoutes);
         if(reason!=null)return reason;
-        var rs=new JavaScriptSerializer().Deserialize<RuleSet>(Request("/rules",null,1300));
-        return SafeRules(rs.rules)?Protection():"rules changed";
+        var rs=new JavaScriptSerializer().Deserialize<RuleSet>(Request("/rules",null,1300,out ruleServer));
+        return controller==ruleServer && SafeRules(rs.rules)?Protection(controller):"rules changed";
     }
     // A local operator may opt in at build time. No startup prompt on an
     // already-active tunnel. Only an observed OFF can queue a new request.
-#if LOCAL_ACTIVATION || SELF_TEST
+#if TASK_ACTIVATION || LOCAL_ACTIVATION || SELF_TEST
     sealed class ActivationEdge {
         bool waiting;
         public bool Observe(string reason) {
@@ -528,7 +537,7 @@ static class HomeCheck {
         }
     }
 #endif
-#if LOCAL_ACTIVATION
+#if TASK_ACTIVATION || LOCAL_ACTIVATION
     static readonly ActivationEdge Edge=new ActivationEdge();
     static int prompting;
     static void OfferActivation(string reason) {
@@ -536,6 +545,14 @@ static class HomeCheck {
         ThreadPool.QueueUserWorkItem(delegate {
             try {
                 if(Ready()!=reason)return;
+#if TASK_ACTIVATION
+                // A single fixed task. No arguments from the profile, no elevation fallback.
+                var request=new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"schtasks.exe"),
+                    @"/Run /TN \ResidentialRoute-Activate"){
+                    UseShellExecute=false, CreateNoWindow=true, WorkingDirectory=Environment.SystemDirectory
+                };
+                using(var child=Process.Start(request))if(child!=null)child.WaitForExit(10000);
+#else
                 // Pin both files at build time and keep them locked through the prompt.
                 using(var shell=File.Open(LocalActivation.Shell,FileMode.Open,FileAccess.Read,FileShare.Read))
                 using(var script=File.Open(LocalActivation.Menu,FileMode.Open,FileAccess.Read,FileShare.Read)) {
@@ -547,6 +564,7 @@ static class HomeCheck {
                     };
                     using(var child=Process.Start(start))if(child!=null)child.WaitForExit();
                 }
+#endif
             } catch(Exception) { /* Cancel or failure leaves the gate closed. */ }
             finally {Interlocked.Exchange(ref prompting,0);}
         });
@@ -564,7 +582,7 @@ static class HomeCheck {
                !StillSelected(approvedGroup,group,port-Port)) reason="selector changed";
             UpdateMode(reason);
         }
-#if LOCAL_ACTIVATION
+#if TASK_ACTIVATION || LOCAL_ACTIVATION
         OfferActivation(reason);
 #endif
     }
